@@ -44,9 +44,11 @@ object MidiParser {
 
             fun vlq(): Int {
                 var v = 0
-                while (p < end) {
+                var count = 0
+                while (p < end && count < 4) {
                     val b = buf[p++].toInt() and 0xFF
                     v = (v shl 7) or (b and 0x7F)
+                    count++
                     if ((b and 0x80) == 0) break
                 }
                 return v
@@ -57,8 +59,17 @@ object MidiParser {
                 if (p >= end) break
                 val b = buf[p].toInt() and 0xFF
                 if ((b and 0x80) != 0) {
+                    if (b >= 0xF8) {
+                        // System real-time message: skip without clearing running status
+                        p++
+                        continue
+                    }
                     status = b
                     p++
+                }
+                if (status == 0) {
+                    p++
+                    continue
                 }
                 val type = status and 0xF0
                 val ch = status and 0x0F
@@ -100,7 +111,7 @@ object MidiParser {
             o = end
         }
 
-        events.sortBy { it.tick }
+        events.sortWith(compareBy<RawMidiEvent>({ it.tick }, { if (it.tempo != null) 0 else 1 }))
         var tempo = 500_000.0
         var lastTick = 0L
         var seconds = 0.0

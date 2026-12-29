@@ -11,6 +11,83 @@ import kotlin.math.roundToInt
 object AudioProcessor {
 
     /**
+     * Safely resolves [start, end) sample indices for [z] inside `z.left`, preventing
+     * out-of-bounds reads on malformed startOff/endOff and checking BOTH channels when
+     * trimming silence on stereo samples.
+     */
+    fun computeZoneBounds(
+        z: Sf2Zone,
+        sf: Sf2Data,
+        trimSilence: Boolean
+    ): Pair<Int, Int> {
+        val s = z.left
+        val sStart = s.start.coerceAtLeast(0)
+        val sEnd = s.end.coerceAtLeast(sStart + 1)
+        val rawStart = sStart.toLong() + z.startOff.toLong()
+        val rawEnd = sEnd.toLong() + z.endOff.toLong()
+        var start = rawStart.coerceIn(sStart.toLong(), (sEnd - 1).toLong()).toInt()
+        var end = rawEnd.coerceIn((start + 1).toLong(), sEnd.toLong()).toInt()
+
+        if (trimSilence && z.loopMode == 0 && end - start > 1) {
+            val probeL = ShortArray(4096)
+            val rightSample = z.right
+            val probeR = if (rightSample != null) ShortArray(4096) else null
+            // Trim leading silence in blocks (checking both L and R when stereo)
+            while (start < end - 1) {
+                val n = (end - 1 - start).coerceAtMost(probeL.size)
+                val readL = sf.readSamplesInt16(start, n, probeL, 0)
+                if (readL <= 0) break
+                val readR = if (rightSample != null && probeR != null) {
+                    val rStart = rightSample.start + (start - s.start)
+                    val rMax = (rightSample.end - rStart).coerceIn(0, readL)
+                    if (rMax > 0) sf.readSamplesInt16(rStart, rMax, probeR, 0) else 0
+                } else 0
+                var found = -1
+                for (i in 0 until readL) {
+                    val ampL = abs(probeL[i].toInt())
+                    val ampR = if (probeR != null && i < readR) abs(probeR[i].toInt()) else 0
+                    if (ampL >= 64 || ampR >= 64) {
+                        found = i
+                        break
+                    }
+                }
+                if (found >= 0) {
+                    start += found
+                    break
+                }
+                start += readL
+            }
+            // Trim trailing silence in blocks (checking both L and R when stereo)
+            while (end > start + 1) {
+                val n = (end - start - 1).coerceAtMost(probeL.size)
+                val blockStart = end - n
+                val readL = sf.readSamplesInt16(blockStart, n, probeL, 0)
+                if (readL <= 0) break
+                val readR = if (rightSample != null && probeR != null) {
+                    val rStart = rightSample.start + (blockStart - s.start)
+                    val rMax = (rightSample.end - rStart).coerceIn(0, readL)
+                    if (rMax > 0) sf.readSamplesInt16(rStart, rMax, probeR, 0) else 0
+                } else 0
+                var found = -1
+                for (i in readL - 1 downTo 0) {
+                    val ampL = abs(probeL[i].toInt())
+                    val ampR = if (probeR != null && i < readR) abs(probeR[i].toInt()) else 0
+                    if (ampL >= 64 || ampR >= 64) {
+                        found = i
+                        break
+                    }
+                }
+                if (found >= 0) {
+                    end = blockStart + found + 1
+                    break
+                }
+                end -= readL
+            }
+        }
+        return start.coerceIn(sStart, sEnd - 1) to end.coerceIn(start + 1, sEnd)
+    }
+
+    /**
      * Extracts raw PCM16 for preview or WAV/SFZ export using bulk block reads
      * (safe and fast even on disk-backed multi-GB SoundFonts).
      */
@@ -24,49 +101,7 @@ object AudioProcessor {
         normalize: Boolean = false
     ): ProcessedPcm {
         val s = z.left
-        var start = (s.start + z.startOff).coerceAtLeast(s.start)
-        var end = (s.end + z.endOff).coerceAtMost(s.end).coerceAtLeast(start + 1)
-
-        if (trimSilence && z.loopMode == 0 && end - start > 1) {
-            val probe = ShortArray(4096)
-            // Trim leading silence in blocks
-            while (start < end - 1) {
-                val n = (end - 1 - start).coerceAtMost(probe.size)
-                val read = sf.readSamplesInt16(start, n, probe, 0)
-                if (read <= 0) break
-                var found = -1
-                for (i in 0 until read) {
-                    if (abs(probe[i].toInt()) >= 64) {
-                        found = i
-                        break
-                    }
-                }
-                if (found >= 0) {
-                    start += found
-                    break
-                }
-                start += read
-            }
-            // Trim trailing silence in blocks
-            while (end > start + 1) {
-                val n = (end - start - 1).coerceAtMost(probe.size)
-                val blockStart = end - n
-                val read = sf.readSamplesInt16(blockStart, n, probe, 0)
-                if (read <= 0) break
-                var found = -1
-                for (i in read - 1 downTo 0) {
-                    if (abs(probe[i].toInt()) >= 64) {
-                        found = i
-                        break
-                    }
-                }
-                if (found >= 0) {
-                    end = blockStart + found + 1
-                    break
-                }
-                end -= read
-            }
-        }
+        val (start, end) = computeZoneBounds(z, sf, trimSilence)
 
         val frames = (end - start).coerceAtLeast(1)
         val srcChannels = if (z.right != null) 2 else 1
@@ -74,16 +109,20 @@ object AudioProcessor {
         val pcm = ShortArray(frames * outChannels)
 
         val trimDelta = start - s.start
-        val rightBase = (z.right?.start ?: 0) + trimDelta
+        val rightSample = z.right
+        val rightBase = (rightSample?.start ?: 0) + trimDelta
 
-        if (srcChannels == 1) {
+        if (srcChannels == 1 || rightSample == null) {
             sf.readSamplesInt16(start, frames, pcm, 0)
         } else {
             // Read left and right channels in bulk to avoid per-sample seek/lock overhead
             val tmpL = ShortArray(frames)
             val tmpR = ShortArray(frames)
             sf.readSamplesInt16(start, frames, tmpL, 0)
-            sf.readSamplesInt16(rightBase, frames, tmpR, 0)
+            val rCount = (rightSample.end - rightBase).coerceIn(0, frames)
+            if (rCount > 0) {
+                sf.readSamplesInt16(rightBase, rCount, tmpR, 0)
+            }
             if (outChannels == 1) {
                 for (i in 0 until frames) {
                     pcm[i] = ((tmpL[i].toInt() + tmpR[i].toInt()) / 2).toShort()

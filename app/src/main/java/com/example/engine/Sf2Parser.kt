@@ -217,8 +217,9 @@ object Sf2Parser {
             var o = start
             while (o + 8 <= end && o + 8 <= buf.size) {
                 val cid = readAscii(o, 4)
-                val size = dv.getInt(o + 4)
-                if (size < 0) break
+                val sizeL = dv.getInt(o + 4).toLong() and 0xFFFF_FFFFL
+                val maxAvail = (buf.size - (o + 8)).toLong().coerceAtLeast(0L)
+                val size = sizeL.coerceAtMost(maxAvail).toInt()
                 val chunkEnd = (o + 8 + size).coerceAtMost(buf.size)
                 if (cid == "LIST" && o + 12 <= chunkEnd) {
                     val type = readAscii(o + 8, 4)
@@ -226,18 +227,21 @@ object Sf2Parser {
                         var p = o + 12
                         while (p + 8 <= chunkEnd) {
                             val sid = readAscii(p, 4)
-                            val ss = dv.getInt(p + 4)
-                            if (ss < 0) break
-                            pdta[sid] = ChunkSlice(p + 8, ss.coerceAtMost(chunkEnd - (p + 8)))
+                            val ssL = dv.getInt(p + 4).toLong() and 0xFFFF_FFFFL
+                            val ssMax = (chunkEnd - (p + 8)).toLong().coerceAtLeast(0L)
+                            val ss = ssL.coerceAtMost(ssMax).toInt()
+                            pdta[sid] = ChunkSlice(p + 8, ss)
                             p += 8 + ss + (ss and 1)
                         }
                     } else {
                         walk(o + 12, chunkEnd)
                     }
                 } else if (cid == "smpl") {
-                    smpl = ChunkSlice(o + 8, size.coerceAtMost(buf.size - (o + 8)))
+                    smpl = ChunkSlice(o + 8, size)
                 }
-                o += 8 + size + (size and 1)
+                val next = o.toLong() + 8L + sizeL + (sizeL and 1L)
+                if (next >= buf.size.toLong() || next <= o.toLong()) break
+                o = next.toInt()
             }
         }
 
@@ -258,7 +262,7 @@ object Sf2Parser {
             return list
         }
 
-        val presetsAll = readRecords("phdr", 38) { idx, o ->
+        val presets = readRecords("phdr", 38) { idx, o ->
             Sf2Preset(
                 index = idx,
                 name = readAscii(o, 20),
@@ -266,12 +270,6 @@ object Sf2Parser {
                 bank = dv.getShort(o + 22).toInt() and 0xFFFF,
                 bag = dv.getShort(o + 24).toInt() and 0xFFFF
             )
-        }
-        // Strip terminal EOP record if present
-        val presets = if (presetsAll.isNotEmpty() && presetsAll.last().name.equals("EOP", ignoreCase = true)) {
-            presetsAll
-        } else {
-            presetsAll
         }
 
         val pbags = readRecords("pbag", 4) { _, o ->
@@ -356,10 +354,31 @@ object Sf2Parser {
         }
     }
 
+    /** Counts instruments excluding trailing EOI sentinel if present. */
+    fun usableInstrumentCount(sf: Sf2Data): Int {
+        if (sf.instruments.isEmpty()) return 0
+        return if (sf.instruments.last().name.equals("EOI", ignoreCase = true)) {
+            (sf.instruments.size - 1).coerceAtLeast(0)
+        } else sf.instruments.size
+    }
+
+    /** Counts samples excluding trailing EOS sentinel if present. */
+    fun usableSampleCount(sf: Sf2Data): Int {
+        if (sf.samples.isEmpty()) return 0
+        return if (sf.samples.last().name.equals("EOS", ignoreCase = true)) {
+            (sf.samples.size - 1).coerceAtLeast(0)
+        } else sf.samples.size
+    }
+
     fun presetDisplayName(p: Sf2Preset, useGmNames: Boolean): String {
-        if (p.bank == 128) {
-            val base = MidiTables.DRUM_KITS[p.program] ?: "Drum Kit"
-            return if (p.name.length > 2) "$base · ${p.name}" else base
+        if (MidiTables.isDrumPreset(p.bank, p.name)) {
+            val base = MidiTables.DRUM_KITS[p.program]
+                ?: "Drum Kit ${p.program.toString().padStart(3, '0')}"
+            return when {
+                p.name.length > 2 && !p.name.equals(base, ignoreCase = true) -> "$base · ${p.name}"
+                p.name.length > 2 -> p.name
+                else -> base
+            }
         }
         if (useGmNames && (p.name.length < 3 || p.name.startsWith("preset", ignoreCase = true))) {
             return MidiTables.gmName(p.program)
@@ -371,14 +390,17 @@ object Sf2Parser {
     fun primaryModuleName(sf: Sf2Data, p: Sf2Preset, useGmNames: Boolean): String {
         val pi = sf.presetPosByIndex[p.index] ?: -1
         if (pi >= 0) {
-            val bagEnd = if (pi + 1 < sf.presets.size) sf.presets[pi + 1].bag else (sf.pbags.size - 1)
+            val hasNext = pi + 1 < sf.presets.size
+            val bagEnd = (if (hasNext) sf.presets[pi + 1].bag else sf.pbags.size)
+                .coerceAtMost(sf.pbags.size)
             for (b in p.bag until bagEnd) {
                 if (b < 0 || b >= sf.pbags.size) continue
                 val gEnd = if (b + 1 < sf.pbags.size) sf.pbags[b + 1].gen else sf.pgens.size
                 for (g in sf.pbags[b].gen until gEnd.coerceAtMost(sf.pgens.size)) {
                     val gen = sf.pgens[g]
                     if (gen.op == 41) {
-                        val inst = sf.instruments.getOrNull(gen.amt)
+                        val instIdx = gen.amt and 0xFFFF
+                        val inst = sf.instruments.getOrNull(instIdx)
                         if (inst != null && inst.name.isNotBlank() && !inst.name.equals("EOI", ignoreCase = true)) {
                             return inst.name
                         }
@@ -391,7 +413,10 @@ object Sf2Parser {
 
     fun zonesForPreset(sf: Sf2Data, p: Sf2Preset): List<Sf2Zone> {
         val pi = sf.presetPosByIndex[p.index] ?: return emptyList()
-        val bagEnd = if (pi + 1 < sf.presets.size) sf.presets[pi + 1].bag else (sf.pbags.size - 1)
+        val hasNext = pi + 1 < sf.presets.size
+        val bagEnd = (if (hasNext) sf.presets[pi + 1].bag else sf.pbags.size)
+            .coerceAtMost(sf.pbags.size)
+        if (bagEnd <= p.bag) return emptyList()
         var pGlobal = emptyMap<Int, Sf2Gen>()
         val zones = ArrayList<Sf2Zone>()
         for (b in p.bag until bagEnd) {
@@ -404,19 +429,23 @@ object Sf2Parser {
             }
             val instGen = gens[41]
             if (instGen == null) {
-                pGlobal = gens
+                if (b == p.bag) pGlobal = gens
                 continue
             }
             val merged = HashMap<Int, Sf2Gen>(pGlobal)
             merged.putAll(gens)
-            zones.addAll(zonesForInstrument(sf, instGen.amt, merged))
+            val instIdx = instGen.amt and 0xFFFF
+            zones.addAll(zonesForInstrument(sf, instIdx, merged))
         }
         return zones
     }
 
     private fun zonesForInstrument(sf: Sf2Data, instIdx: Int, pGens: Map<Int, Sf2Gen>): List<Sf2Zone> {
         val inst = sf.instruments.getOrNull(instIdx) ?: return emptyList()
-        val bagEnd = if (instIdx + 1 < sf.instruments.size) sf.instruments[instIdx + 1].bag else (sf.ibags.size - 1)
+        val hasNext = instIdx + 1 < sf.instruments.size
+        val bagEnd = (if (hasNext) sf.instruments[instIdx + 1].bag else sf.ibags.size)
+            .coerceAtMost(sf.ibags.size)
+        if (bagEnd <= inst.bag) return emptyList()
         var iGlobal = emptyMap<Int, Sf2Gen>()
         val rawZones = ArrayList<Sf2Zone>()
 
@@ -430,7 +459,7 @@ object Sf2Parser {
             }
             val sampleGen = gens[53]
             if (sampleGen == null) {
-                iGlobal = gens
+                if (b == inst.bag) iGlobal = gens
                 continue
             }
             val g = HashMap<Int, Sf2Gen>(iGlobal)
@@ -438,13 +467,25 @@ object Sf2Parser {
 
             val sampleIdx = sampleGen.amt and 0xFFFF
             val sample = sf.samples.getOrNull(sampleIdx) ?: continue
-            if (sample.end <= sample.start) continue
+            val sStartU = sample.start.toLong() and 0xFFFF_FFFFL
+            val sEndU = sample.end.toLong() and 0xFFFF_FFFFL
+            if (sEndU <= sStartU) continue
 
             fun sum(op: Int): Int = (g[op]?.amt ?: 0) + (pGens[op]?.amt ?: 0)
             fun has(op: Int): Boolean = g.containsKey(op) || pGens.containsKey(op)
 
-            val keyRange = g[43] ?: pGens[43]
-            val velRange = g[44] ?: pGens[44]
+            val iKey = g[43]
+            val pKey = pGens[43]
+            val keyLow = maxOf(iKey?.lo ?: 0, pKey?.lo ?: 0).coerceIn(0, 127)
+            val keyHigh = minOf(iKey?.hi ?: 127, pKey?.hi ?: 127).coerceIn(0, 127)
+            if (keyLow > keyHigh) continue
+
+            val iVel = g[44]
+            val pVel = pGens[44]
+            val velLow = maxOf(iVel?.lo ?: 0, pVel?.lo ?: 0).coerceIn(0, 127)
+            val velHigh = minOf(iVel?.hi ?: 127, pVel?.hi ?: 127).coerceIn(0, 127)
+            if (velLow > velHigh) continue
+
             val modes = (g[54]?.amt ?: 0) and 3
             val overrideRoot = g[58]?.amt
             val root = if (overrideRoot != null && overrideRoot in 0..127) {
@@ -461,10 +502,10 @@ object Sf2Parser {
                     left = sample,
                     right = null,
                     moduleName = inst.name.ifBlank { sample.name },
-                    keyLow = keyRange?.lo ?: 0,
-                    keyHigh = keyRange?.hi ?: 127,
-                    velLow = velRange?.lo ?: 1,
-                    velHigh = velRange?.hi ?: 127,
+                    keyLow = keyLow,
+                    keyHigh = keyHigh,
+                    velLow = velLow,
+                    velHigh = velHigh,
                     root = root,
                     coarse = if (has(51)) sum(51) else 0,
                     fine = (if (has(52)) sum(52) else 0) + sample.corr,
@@ -477,7 +518,7 @@ object Sf2Parser {
                     loopEndOff = (if (has(3)) sum(3) else 0) + (if (has(50)) sum(50) * 32768 else 0),
                     attack = if (has(34)) 2.0.pow(sum(34) / 1200.0).toFloat() else -1f,
                     decay = if (has(36)) 2.0.pow(sum(36) / 1200.0).toFloat() else -1f,
-                    sustain = if (has(37)) 10.0.pow(-sum(37) / 200.0).toFloat() else -1f,
+                    sustain = if (has(37)) 10.0.pow(-sum(37) / 200.0).toFloat().coerceIn(0f, 1f) else -1f,
                     release = if (has(38)) 2.0.pow(sum(38) / 1200.0).toFloat() else -1f
                 )
             )
@@ -491,15 +532,27 @@ object Sf2Parser {
             val z = rawZones[i]
             if (z.sample.type == 2 || z.sample.type == 4) {
                 val partnerIdx = rawZones.indices.firstOrNull { j ->
+                    j != i && !used[j] && rawZones[j].sample.index == z.sample.link &&
+                        rawZones[j].keyLow == z.keyLow && rawZones[j].keyHigh == z.keyHigh &&
+                        rawZones[j].velLow == z.velLow && rawZones[j].velHigh == z.velHigh
+                } ?: rawZones.indices.firstOrNull { j ->
                     j != i && !used[j] && rawZones[j].sample.index == z.sample.link
                 }
                 if (partnerIdx != null) {
                     used[partnerIdx] = true
                     used[i] = true
                     val partner = rawZones[partnerIdx]
-                    val left = if (z.sample.type == 2) z.sample else partner.sample
-                    val right = if (z.sample.type == 2) partner.sample else z.sample
-                    out.add(z.copy(left = left, right = right))
+                    val leftZone = if (z.sample.type == 2) z else partner
+                    val rightZone = if (z.sample.type == 2) partner else z
+                    // Average L/R pan so hard-left (-1) + hard-right (+1) becomes centered stereo (0)
+                    val stereoPan = ((leftZone.pan + rightZone.pan) * 0.5f).coerceIn(-1f, 1f)
+                    out.add(
+                        leftZone.copy(
+                            left = leftZone.sample,
+                            right = rightZone.sample,
+                            pan = stereoPan
+                        )
+                    )
                     continue
                 }
             }

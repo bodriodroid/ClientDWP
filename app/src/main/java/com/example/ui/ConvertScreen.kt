@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
@@ -79,9 +80,11 @@ import com.example.engine.ConversionOptions
 import com.example.engine.ExportFormat
 import com.example.engine.ExportPlanner
 import com.example.engine.FolderMode
+import com.example.engine.MidiTables
 import com.example.engine.NamePattern
 import com.example.engine.PresetFilter
 import com.example.engine.PresetSummary
+import com.example.engine.Sf2Parser
 import com.example.engine.Sf2Preset
 import com.example.ui.theme.LocalStudioColors
 import com.example.ui.theme.MonoFontFamily
@@ -120,6 +123,7 @@ fun ConvertScreen(
     var dspExpanded by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<PresetSummary?>(null) }
     var expandedFolders by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showAllFolders by remember { mutableStateOf(false) }
 
     val filteredPresets = remember(
         state.presetSummaries,
@@ -312,8 +316,8 @@ fun ConvertScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             StatTile(state.presets.size.toString(), strings.presets, Modifier.weight(1f))
-                            StatTile((state.sf2.instruments.size - 1).coerceAtLeast(0).toString(), strings.instruments, Modifier.weight(1f))
-                            StatTile((state.sf2.samples.size - 1).coerceAtLeast(0).toString(), strings.samples, Modifier.weight(1f))
+                            StatTile(Sf2Parser.usableInstrumentCount(state.sf2).toString(), strings.instruments, Modifier.weight(1f))
+                            StatTile(Sf2Parser.usableSampleCount(state.sf2).toString(), strings.samples, Modifier.weight(1f))
                             StatTile(state.sf2SizeLabel, strings.sf2Size, Modifier.weight(1f))
                         }
                         if (state.isHeavySf2) {
@@ -369,6 +373,19 @@ fun ConvertScreen(
                         onValueChange = onSearchChange,
                         placeholder = { Text(strings.searchHint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                        trailingIcon = if (state.searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { onSearchChange("") },
+                                    modifier = Modifier.testTag("clear_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = strings.clearSearchCd
+                                    )
+                                }
+                            }
+                        } else null,
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -411,10 +428,11 @@ fun ConvertScreen(
                         )
                         if (state.availableBanks.size > 1) {
                             state.availableBanks.forEach { bank ->
+                                val tag = MidiTables.bankLabel(bank)
                                 FilterChip(
                                     selected = state.bankFilter == bank,
                                     onClick = { onBankFilterChange(if (state.bankFilter == bank) null else bank) },
-                                    label = { Text("B$bank") }
+                                    label = { Text("B$bank · $tag") }
                                 )
                             }
                         }
@@ -552,7 +570,8 @@ fun ConvertScreen(
                             }
 
                             val maxShown = 14
-                            state.folderPreviews.take(maxShown).forEach { folder ->
+                            val shownFolders = if (showAllFolders) state.folderPreviews else state.folderPreviews.take(maxShown)
+                            shownFolders.forEach { folder ->
                                 val isExpanded = expandedFolders.contains(folder.folderPath) || state.folderPreviews.size <= 6
                                 Column(
                                     modifier = Modifier
@@ -627,12 +646,17 @@ fun ConvertScreen(
                                 }
                             }
                             if (state.folderPreviews.size > maxShown) {
-                                Text(
-                                    text = strings.moreFoldersFmt(state.folderPreviews.size - maxShown),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = studio.amberHighlight,
-                                    modifier = Modifier.padding(start = 12.dp)
-                                )
+                                TextButton(
+                                    onClick = { showAllFolders = !showAllFolders },
+                                    modifier = Modifier.testTag("toggle_all_folders_button")
+                                ) {
+                                    Text(
+                                        text = if (showAllFolders) strings.showLessFoldersLabel
+                                        else strings.moreFoldersFmt(state.folderPreviews.size - maxShown),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = studio.amberHighlight
+                                    )
+                                }
                             }
                             if (state.folderPreviews.isEmpty()) {
                                 Text(

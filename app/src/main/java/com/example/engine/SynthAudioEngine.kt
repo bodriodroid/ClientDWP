@@ -72,6 +72,7 @@ class SynthAudioEngine {
     @Volatile private var running = false
     @Volatile var masterVolume: Float = 0.8f
 
+    @Synchronized
     private fun ensureMixerRunning() {
         if (running && mixerJob?.isActive == true) return
         running = true
@@ -262,7 +263,11 @@ class SynthAudioEngine {
 
         for (z in matching) {
             while (voices.size >= MAX_VOICES) {
-                voices.removeAt(0)
+                try {
+                    if (voices.isNotEmpty()) voices.removeAt(0) else break
+                } catch (_: IndexOutOfBoundsException) {
+                    break
+                }
             }
             val extracted = AudioProcessor.extractZonePcm(z, sf)
             if (extracted.frames <= 1) continue
@@ -272,14 +277,14 @@ class SynthAudioEngine {
             val attenLin = 10.0.pow(-z.attenDb / 20.0).toFloat()
             val velLin = 0.3f + 0.7f * (velocity.coerceIn(1, 127) / 127f)
             val amp = (attenLin * velLin * 0.55f).coerceIn(0f, 1.2f)
-            val panAngle = (z.pan + 1f) * 0.5f // 0..1
-            val gainL = amp * (1f - panAngle * 0.5f)
-            val gainR = amp * (0.5f + panAngle * 0.5f)
+            val panPos = ((z.pan + 1f) * 0.5f).coerceIn(0f, 1f)
+            val gainL = amp * (1f - panPos)
+            val gainR = amp * panPos
 
             val hasLoop = z.loopMode == 1 || z.loopMode == 3
-            val loopStart = ((z.left.loopStart + z.loopStartOff) - extracted.start)
+            val loopStart = ((z.left.loopStart.toLong() + z.loopStartOff.toLong()) - extracted.start.toLong())
                 .toDouble().coerceIn(0.0, (extracted.frames - 2).coerceAtLeast(0).toDouble())
-            val loopEnd = ((z.left.loopEnd + z.loopEndOff) - extracted.start)
+            val loopEnd = ((z.left.loopEnd.toLong() + z.loopEndOff.toLong()) - extracted.start.toLong())
                 .toDouble().coerceIn(loopStart + 1.0, (extracted.frames - 1).coerceAtLeast(1).toDouble())
 
             val atk = if (z.attack >= 0f) z.attack.coerceIn(0.002f, 2f) else 0.004f
@@ -369,6 +374,7 @@ class SynthAudioEngine {
         }
     }
 
+    @Synchronized
     fun release() {
         midiJob?.cancel()
         sequenceJob?.cancel()

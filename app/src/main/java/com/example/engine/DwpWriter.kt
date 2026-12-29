@@ -9,6 +9,7 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -224,67 +225,39 @@ object DwpWriter {
         floatChunkBuf: ByteArray = ByteArray(64 * 1024)
     ): ByteArray {
         val s = z.left
-        var start = (s.start + z.startOff).coerceAtLeast(s.start)
-        var end = (s.end + z.endOff).coerceAtMost(s.end).coerceAtLeast(start + 1)
+        val (start, end) = AudioProcessor.computeZoneBounds(z, sf, options.trimSilence)
 
-        if (options.trimSilence && z.loopMode == 0 && end - start > 1) {
-            val probe = ShortArray(4096)
-            while (start < end - 1) {
-                val n = (end - 1 - start).coerceAtMost(probe.size)
-                val read = sf.readSamplesInt16(start, n, probe, 0)
-                if (read <= 0) break
-                var found = -1
-                for (i in 0 until read) {
-                    if (abs(probe[i].toInt()) >= 64) { found = i; break }
-                }
-                if (found >= 0) { start += found; break }
-                start += read
-            }
-            while (end > start + 1) {
-                val n = (end - start - 1).coerceAtMost(probe.size)
-                val blockStart = end - n
-                val read = sf.readSamplesInt16(blockStart, n, probe, 0)
-                if (read <= 0) break
-                var found = -1
-                for (i in read - 1 downTo 0) {
-                    if (abs(probe[i].toInt()) >= 64) { found = i; break }
-                }
-                if (found >= 0) { end = blockStart + found + 1; break }
-                end -= read
-            }
-        }
-        start = start.coerceAtLeast(s.start)
-        end = end.coerceAtMost(s.end).coerceAtLeast(start + 1)
-
-        val frames0 = end - start
+        val frames0 = (end - start).coerceAtLeast(1)
         val block = 512
         val frames = ceil(frames0.toDouble() / block).toInt() * block
-        val channels = if (z.right != null) 2 else 1
+        val srcChannels = if (z.right != null) 2 else 1
+        val channels = if (options.toMono && srcChannels == 2) 1 else srcChannels
         val pcm = ShortArray((frames + block) * channels)
 
         // Bulk PCM read (1 seek per channel instead of per-sample locking!)
-        if (channels == 1) {
+        val rightSample = z.right
+        if (srcChannels == 1 || rightSample == null) {
             sf.readSamplesInt16(start, frames0, pcm, 256)
         } else {
             val tmpL = ShortArray(frames0)
             val tmpR = ShortArray(frames0)
-            val rightBase = (z.right?.start ?: 0) + (start - s.start)
+            val rightBase = rightSample.start + (start - s.start)
             sf.readSamplesInt16(start, frames0, tmpL, 0)
-            sf.readSamplesInt16(rightBase, frames0, tmpR, 0)
-            var o = 256 * 2
-            for (i in 0 until frames0) {
-                pcm[o++] = tmpL[i]
-                pcm[o++] = tmpR[i]
+            val rCount = (rightSample.end - rightBase).coerceIn(0, frames0)
+            if (rCount > 0) {
+                sf.readSamplesInt16(rightBase, rCount, tmpR, 0)
             }
-        }
-
-        if (options.toMono && channels == 2) {
-            var o = 256 * 2
-            for (i in 0 until frames) {
-                val m = ((pcm[o].toInt() + pcm[o + 1].toInt()) / 2).toShort()
-                pcm[o] = m
-                pcm[o + 1] = m
-                o += 2
+            if (channels == 1) {
+                // True 1-channel mono output cuts DWP size & RAM in half
+                for (i in 0 until frames0) {
+                    pcm[256 + i] = ((tmpL[i].toInt() + tmpR[i].toInt()) / 2).toShort()
+                }
+            } else {
+                var o = 256 * 2
+                for (i in 0 until frames0) {
+                    pcm[o++] = tmpL[i]
+                    pcm[o++] = tmpR[i]
+                }
             }
         }
 
@@ -318,7 +291,10 @@ object DwpWriter {
             }
         }
 
-        val rootAdj = (z.root - z.coarse - options.transpose).coerceIn(0, 127)
+        // Fold fine-tune outside -50..50 cents into semitone root shift (lossless tuning)
+        val extraSemi = (z.fine / 100.0).roundToInt()
+        val remFine = (z.fine - extraSemi * 100).coerceIn(-50, 50)
+        val rootAdj = (z.root - z.coarse - extraSemi - options.transpose).coerceIn(0, 127)
         val safeInst = sanitizeFileName(instName)
         val suffix = if (idx > 0) "_$idx" else ""
         val sampleName = "${safeInst}_${MidiTables.noteName(rootAdj)}_${z.velHigh}$suffix"
@@ -350,10 +326,12 @@ object DwpWriter {
                     while (stride < targetStride) stride *= 2
                     dv.putInt(12, stride)
                     dv.putFloat(16, rate.toFloat())
-                    if (z.loopMode == 1 || z.loopMode == 3) {
+                    val ls = ((s.loopStart.toLong() + z.loopStartOff.toLong()) - start.toLong())
+                        .coerceIn(0L, frames.toLong()).toInt()
+                    val le = ((s.loopEnd.toLong() + z.loopEndOff.toLong()) - start.toLong())
+                        .coerceIn(0L, frames.toLong()).toInt()
+                    if ((z.loopMode == 1 || z.loopMode == 3) && le > ls) {
                         dv.putInt(20, if (z.loopMode == 3) 3 else 2)
-                        val ls = ((s.loopStart + z.loopStartOff) - start).coerceIn(0, frames)
-                        val le = ((s.loopEnd + z.loopEndOff) - start).coerceIn(0, frames)
                         dv.putInt(24, ls)
                         dv.putInt(28, le)
                     } else {
@@ -364,7 +342,7 @@ object DwpWriter {
                     writeChunk(out, c.tag, p, hdr)
                 }
                 0x01f8 -> {
-                    p[5] = z.fine.coerceIn(-50, 50).toByte()
+                    p[5] = remFine.toByte()
                     writeChunk(out, c.tag, p, hdr)
                 }
                 0x01fd -> {
@@ -416,7 +394,8 @@ object DwpWriter {
     fun makeDwb(
         entries: List<Pair<String, List<Sf2Zone>>>,
         sf: Sf2Data,
-        options: ConversionOptions
+        options: ConversionOptions,
+        isCancelled: () -> Boolean = { false }
     ): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(DwpTemplates.bankHeaderBytes)
@@ -429,11 +408,12 @@ object DwpWriter {
             writeChunk(out, 0x0005, block)
         }
         for (slot in 0 until 16) {
+            if (isCancelled()) throw java.util.concurrent.CancellationException("Export cancelled")
             val entry = entries.getOrNull(slot)
             val dwp = if (entry != null) {
-                makeDwp(entry.first, entry.second, sf, options)
+                makeDwp(entry.first, entry.second, sf, options, isCancelled)
             } else {
-                makeDwp("Empty", emptyList(), sf, options)
+                makeDwp("Empty", emptyList(), sf, options, isCancelled)
             }
             val payload = dwp.copyOfRange(48, dwp.size)
             ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).putInt(0x0c, slot)
@@ -442,7 +422,7 @@ object DwpWriter {
         return out.toByteArray()
     }
 
-    /** Builds SFZ definition text referencing samples inside `samples/`. */
+    /** Builds SFZ definition text referencing samples inside `samples/`. Always formats floats with Locale.US dots. */
     fun makeSfzText(
         name: String,
         zones: List<Sf2Zone>,
@@ -455,7 +435,8 @@ object DwpWriter {
         sb.append("<control>\ndefault_path=samples/\n\n<group>\n")
         zones.forEachIndexed { i, z ->
             val fn = sampleFileNames.getOrElse(i) { "${sanitizeFileName(name)}_$i.wav" }
-            val start = (z.left.start + z.startOff).coerceAtLeast(z.left.start)
+            val (start, end) = AudioProcessor.computeZoneBounds(z, sf, options.trimSilence)
+            val frames = (end - start).coerceAtLeast(1)
             val rootAdj = (z.root - z.coarse - options.transpose).coerceIn(0, 127)
             val volDb = -z.attenDb + options.gainDb
             sb.append("\n<region>\n")
@@ -463,18 +444,24 @@ object DwpWriter {
             sb.append("lokey=").append(z.keyLow).append(" hikey=").append(z.keyHigh)
                 .append(" pitch_keycenter=").append(rootAdj).append('\n')
             sb.append("lovel=").append(z.velLow).append(" hivel=").append(z.velHigh).append('\n')
-            if (abs(volDb) > 0.01f) sb.append("volume=").append(String.format("%.1f", volDb)).append('\n')
+            if (abs(volDb) > 0.01f) sb.append("volume=").append(String.format(Locale.US, "%.1f", volDb)).append('\n')
             if (abs(z.pan) > 0.001f) sb.append("pan=").append((z.pan * 100f).roundToInt()).append('\n')
             if (z.fine != 0) sb.append("tune=").append(z.fine).append('\n')
             if (z.loopMode == 1 || z.loopMode == 3) {
-                sb.append("loop_mode=").append(if (z.loopMode == 3) "loop_sustain" else "loop_continuous").append('\n')
-                sb.append("loop_start=").append(((z.left.loopStart + z.loopStartOff) - start).coerceAtLeast(0)).append('\n')
-                sb.append("loop_end=").append(((z.left.loopEnd + z.loopEndOff) - start).coerceAtLeast(0)).append('\n')
+                val ls = ((z.left.loopStart.toLong() + z.loopStartOff.toLong()) - start.toLong())
+                    .coerceIn(0L, frames.toLong()).toInt()
+                val le = ((z.left.loopEnd.toLong() + z.loopEndOff.toLong()) - start.toLong())
+                    .coerceIn(0L, frames.toLong()).toInt()
+                if (le > ls) {
+                    sb.append("loop_mode=").append(if (z.loopMode == 3) "loop_sustain" else "loop_continuous").append('\n')
+                    sb.append("loop_start=").append(ls).append('\n')
+                    sb.append("loop_end=").append(le).append('\n')
+                }
             }
-            if (z.attack >= 0f) sb.append("ampeg_attack=").append(String.format("%.3f", z.attack)).append('\n')
-            if (z.decay >= 0f) sb.append("ampeg_decay=").append(String.format("%.3f", z.decay)).append('\n')
-            if (z.sustain >= 0f) sb.append("ampeg_sustain=").append((z.sustain * 100f).roundToInt()).append('\n')
-            if (z.release >= 0f) sb.append("ampeg_release=").append(String.format("%.3f", z.release)).append('\n')
+            if (z.attack >= 0f) sb.append("ampeg_attack=").append(String.format(Locale.US, "%.3f", z.attack)).append('\n')
+            if (z.decay >= 0f) sb.append("ampeg_decay=").append(String.format(Locale.US, "%.3f", z.decay)).append('\n')
+            if (z.sustain >= 0f) sb.append("ampeg_sustain=").append((z.sustain * 100f).roundToInt().coerceIn(0, 100)).append('\n')
+            if (z.release >= 0f) sb.append("ampeg_release=").append(String.format(Locale.US, "%.3f", z.release)).append('\n')
         }
         return sb.toString().toByteArray(Charsets.UTF_8)
     }
@@ -537,7 +524,8 @@ object DwpWriter {
                         val usable = (total - guard * 2).coerceAtLeast(0)
                         val arr = ShortArray(usable)
                         for (i in 0 until usable) {
-                            val v = pdv.getFloat((guard + i) * 4)
+                            val raw = pdv.getFloat((guard + i) * 4)
+                            val v = if (raw.isFinite()) raw else 0f
                             arr[i] = (v * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                         }
                         pcm = arr

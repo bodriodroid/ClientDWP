@@ -40,15 +40,44 @@ object MidiTables {
 
     val DRUM_KITS: Map<Int, String> = mapOf(
         0 to "Standard Kit",
+        1 to "Standard 2 Kit",
+        2 to "Standard 3 Kit",
         8 to "Room Kit",
+        9 to "Room 2 Kit",
         16 to "Power Kit",
+        17 to "Rock Kit",
         24 to "Electronic Kit",
-        25 to "TR-808 Kit",
+        25 to "TR-808 / Analog Kit",
+        26 to "Analog 2 Kit",
         32 to "Jazz Kit",
+        33 to "Jazz 2 Kit",
         40 to "Brush Kit",
+        41 to "Brush 2 Kit",
         48 to "Orchestra Kit",
-        56 to "SFX Kit"
+        49 to "Symphony Kit",
+        56 to "SFX Kit",
+        64 to "SFX 2 Kit",
+        127 to "CM-64/32L Kit"
     )
+
+    /** Detects GM/GS drum bank (128) as well as Yamaha XG drum/SFX kit banks (127/126). */
+    fun isDrumPreset(bank: Int, name: String = ""): Boolean {
+        if (bank == 128) return true
+        if (bank == 127 || bank == 126) {
+            val lower = name.lowercase()
+            return lower.contains("kit") || lower.contains("drum") ||
+                lower.contains("sfx") || lower.contains("perc") || lower.isBlank()
+        }
+        return false
+    }
+
+    fun bankLabel(bank: Int): String = when (bank) {
+        0 -> "GM"
+        126 -> "XG SFX"
+        127 -> "XG Drum"
+        128 -> "Drums"
+        else -> "GS/XG"
+    }
 
     val DRUM_NOTES: Map<Int, String> = mapOf(
         35 to "Acoustic Bass Drum", 36 to "Bass Drum 1", 37 to "Side Stick", 38 to "Acoustic Snare",
@@ -72,8 +101,8 @@ object MidiTables {
 
     fun gmName(program: Int): String = GM_NAMES.getOrElse(program) { "Preset $program" }
 
-    fun gmCategory(bank: Int, program: Int): String {
-        if (bank == 128) return "Drums"
+    fun gmCategory(bank: Int, program: Int, name: String = ""): String {
+        if (isDrumPreset(bank, name)) return "Drums"
         return when (program) {
             in 0..7 -> "Piano"
             in 8..15 -> "Chromatic Percussion"

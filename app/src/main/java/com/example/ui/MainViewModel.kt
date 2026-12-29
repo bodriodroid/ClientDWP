@@ -101,6 +101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var zonesCache: Map<Int, List<Sf2Zone>> = emptyMap()
     private var moduleNamesCache: Map<Int, String> = emptyMap()
+    private var activeSf2CacheFile: File? = null
     private var highlightClearJob: Job? = null
     private var activeJob: Job? = null
     @Volatile private var cancelRequested = false
@@ -124,6 +125,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         activeJob?.cancel()
         _state.value.sf2?.close()
+        activeSf2CacheFile?.delete()
+        activeSf2CacheFile = null
         synth.release()
         super.onCleared()
     }
@@ -296,9 +299,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(isBusy = true, progressDone = 0, progressTotal = 0, busyDetail = name) }
             try {
                 val ctx = getApplication<Application>()
-                val sf = withContext(Dispatchers.IO) {
+                val (sf, newCacheFile) = withContext(Dispatchers.IO) {
                     val totalSize = queryFileSize(ctx, uri)
-                    val cacheFile = File(ctx.cacheDir, "active_soundfont.sf2")
+                    // Unique file avoids overwriting the RandomAccessFile held by the currently open SF2
+                    val cacheFile = File(ctx.cacheDir, "active_soundfont_${System.currentTimeMillis()}.sf2")
                     var copied = 0L
                     var lastReportMs = 0L
                     val buf = ByteArray(256 * 1024)
@@ -330,9 +334,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         throw CancellationException("Load cancelled")
                     }
                     // Parse headers directly from disk — keeps multi-GB `smpl` block out of RAM
-                    Sf2Parser.parseFile(cacheFile, name)
+                    try {
+                        Sf2Parser.parseFile(cacheFile, name) to cacheFile
+                    } catch (e: Exception) {
+                        cacheFile.delete()
+                        throw e
+                    }
                 }
-                applyLoadedSf2(sf)
+                applyLoadedSf2(sf, newCacheFile)
             } catch (_: CancellationException) {
                 _state.update { it.copy(statusBanner = "Carga cancelada") }
             } catch (e: OutOfMemoryError) {
@@ -347,8 +356,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun applyLoadedSf2(sf: Sf2Data) {
+    private suspend fun applyLoadedSf2(sf: Sf2Data, backingCacheFile: File? = null) {
         val oldSf = _state.value.sf2
+        val oldCacheFile = activeSf2CacheFile
         val useGm = _state.value.options.useGmNames
         val (usable, cache, modules) = withContext(Dispatchers.Default) {
             val list = Sf2Parser.usablePresets(sf)
@@ -369,8 +379,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isHeavy = sf.sizeBytes >= 250L * 1024L * 1024L
         val banks = usable.map { it.bank }.distinct().sorted()
 
-        val melodic = usable.count { it.bank != 128 }
+        val melodic = usable.count { !MidiTables.isDrumPreset(it.bank, it.name) }
         val drums = usable.size - melodic
+        val emptyCount = usable.count { cache[it.index].isNullOrEmpty() }
+        val bankBreakdown = usable.groupingBy { it.bank }.eachCount()
+            .toSortedMap()
+            .entries
+            .take(12)
+            .joinToString(", ") { (b, c) -> "B$b(${MidiTables.bankLabel(b)}): $c" }
         val stereo = sf.samples.count { it.type == 2 || it.type == 4 }
         val looped = sf.samples.count { it.loopEnd > it.loopStart }
 
@@ -392,7 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activePreset = firstPreset,
                 activeZones = firstZones,
                 activePresetName = firstPreset?.let { Sf2Parser.presetDisplayName(it, s.options.useGmNames) }.orEmpty(),
-                activePresetIsDrum = firstPreset?.bank == 128,
+                activePresetIsDrum = firstPreset?.let { MidiTables.isDrumPreset(it.bank, it.name) } == true,
                 waveform = firstWave,
                 lastPlayedMidi = null,
                 highlightedKeys = emptySet(),
@@ -400,12 +416,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             recomputeDerived(updated)
         }
+        activeSf2CacheFile = backingCacheFile
         if (oldSf != null && oldSf !== sf) {
             oldSf.close()
         }
+        if (oldCacheFile != null && oldCacheFile != backingCacheFile) {
+            oldCacheFile.delete()
+        }
         val modeNote = if (sf.isDiskBacked) "streaming disco" else "RAM"
         appendLog("Cargado: ${sf.fileName} ($sizeLabel · $modeNote) — ${usable.size} presets")
-        appendLog("Estadísticas: $melodic melódicos, $drums batería, $stereo estéreo enlazados, $looped/${sf.samples.size} con loop")
+        appendLog("Bancos: $bankBreakdown")
+        appendLog("Estadísticas: $melodic melódicos, $drums batería/kits, $stereo estéreo enlazados, $looped/${sf.samples.size} con loop")
+        if (emptyCount > 0) {
+            appendLog("Nota: $emptyCount preset(s) no tienen zonas/samples válidos.")
+        }
         if (isHeavy) {
             appendLog("AVISO: SF2 pesado ($sizeLabel). Modo optimizado activo; exporta por lotes para evitar lag.")
         }
@@ -413,10 +437,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun recomputeDerived(s: MainUiState): MainUiState {
         val sf = s.sf2 ?: return s.copy(presetSummaries = emptyList(), folderPreviews = emptyList())
+        // Count drum presets per (bank, program) so displayed folder matches merged export folder
+        val drumKitCounts = HashMap<Pair<Int, Int>, Int>()
+        if (s.options.mergeDrums) {
+            for (p in s.presets) {
+                if (MidiTables.isDrumPreset(p.bank, p.name)) {
+                    val key = p.bank to p.program
+                    drumKitCounts[key] = (drumKitCounts[key] ?: 0) + 1
+                }
+            }
+        }
+        fun resolvedFolder(p: Sf2Preset, isDrum: Boolean): String {
+            val hasCustom = !s.customFolders[p.index].isNullOrBlank()
+            if (!hasCustom && isDrum && s.options.mergeDrums && (drumKitCounts[p.bank to p.program] ?: 0) > 1) {
+                if (s.options.folderMode == FolderMode.PER_GM_CATEGORY) return "Drums"
+                val progStr = p.program.toString().padStart(3, '0')
+                val kitLabel = if (p.program == 0 && p.bank == 128) "Drum Kit"
+                    else MidiTables.DRUM_KITS[p.program] ?: "Drum Kit $progStr"
+                return sanitizeFolderName(kitLabel, "Drum Kit")
+            }
+            return ExportPlanner.folderForPreset(sf, p, s.options, s.customFolders)
+        }
+
         val summaries = s.presets.map { p ->
             val display = Sf2Parser.presetDisplayName(p, s.options.useGmNames)
             val module = moduleNamesCache[p.index] ?: Sf2Parser.primaryModuleName(sf, p, s.options.useGmNames)
-            val folder = ExportPlanner.folderForPreset(sf, p, s.options, s.customFolders)
+            val isDrum = MidiTables.isDrumPreset(p.bank, p.name)
+            val folder = resolvedFolder(p, isDrum)
             val zCount = zonesCache[p.index]?.size ?: 0
             PresetSummary(
                 preset = p,
@@ -426,12 +473,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 hasCustomFolder = !s.customFolders[p.index].isNullOrBlank(),
                 isFavorite = s.favoriteKeys.contains(favKey(sf.fileName, p)),
                 zoneCount = zCount,
-                isDrum = p.bank == 128,
-                category = MidiTables.gmCategory(p.bank, p.program)
+                isDrum = isDrum,
+                category = MidiTables.gmCategory(p.bank, p.program, p.name)
             )
         }
         val activeName = s.activePreset?.let { Sf2Parser.presetDisplayName(it, s.options.useGmNames) }.orEmpty()
-        val activeFolder = s.activePreset?.let { ExportPlanner.folderForPreset(sf, it, s.options, s.customFolders) }.orEmpty()
+        val activeFolder = s.activePreset?.let {
+            resolvedFolder(it, MidiTables.isDrumPreset(it.bank, it.name))
+        }.orEmpty()
         return recomputePreviews(
             s.copy(
                 presetSummaries = summaries,
@@ -481,18 +530,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectPresetForAudition(preset: Sf2Preset, switchToTab: Boolean = true) {
         val sf = _state.value.sf2 ?: return
         val zones = zonesCache[preset.index] ?: Sf2Parser.zonesForPreset(sf, preset)
-        val wave = zones.firstOrNull()?.let { synth.buildWaveform(it, sf) }
-        val folder = ExportPlanner.folderForPreset(sf, preset, _state.value.options, _state.value.customFolders)
+        val folder = _state.value.presetSummaries.firstOrNull { it.preset.index == preset.index }?.folderName
+            ?: ExportPlanner.folderForPreset(sf, preset, _state.value.options, _state.value.customFolders)
         _state.update { s ->
             s.copy(
                 activePreset = preset,
                 activeZones = zones,
                 activePresetName = Sf2Parser.presetDisplayName(preset, s.options.useGmNames),
                 activePresetFolder = folder,
-                activePresetIsDrum = preset.bank == 128,
-                waveform = wave,
+                activePresetIsDrum = MidiTables.isDrumPreset(preset.bank, preset.name),
+                waveform = null,
                 activeTab = if (switchToTab) StudioTab.AUDITION else s.activeTab
             )
+        }
+        // Build waveform off the main thread so disk-backed 3 GB SF2s never freeze the UI
+        val firstZone = zones.firstOrNull() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val wave = synth.buildWaveform(firstZone, sf)
+            _state.update { s ->
+                if (s.activePreset?.index == preset.index && s.sf2 === sf) s.copy(waveform = wave) else s
+            }
         }
     }
 
@@ -533,7 +590,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 val zones = zonesCache[p.index] ?: Sf2Parser.zonesForPreset(sf, p)
                                 name to zones
                             }
-                        val dwbBytes = DwpWriter.makeDwb(entries, sf, s.options)
+                        val dwbBytes = DwpWriter.makeDwb(entries, sf, s.options) { cancelRequested || !isActive }
                         getApplication<Application>().contentResolver.openOutputStream(uri)?.use {
                             it.write(dwbBytes)
                         } ?: throw IllegalStateException("No se pudo abrir el destino para escritura")
@@ -783,10 +840,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val sf = s.sf2 ?: return
         val base = (s.octave + 1) * 12
         val notes = listOf(0, 2, 4, 5, 7, 9, 11, 12).map { base + it }
+        val presetIdx = s.activePreset?.index
         synth.playSequence(sf, s.activeZones, notes, stepMs = 240, velocity = s.velocity) { n, hit ->
             flashKey(n, clearMs = 260)
             hit.firstOrNull()?.let { z ->
-                _state.update { it.copy(waveform = synth.buildWaveform(z, sf)) }
+                viewModelScope.launch(Dispatchers.IO) {
+                    val w = synth.buildWaveform(z, sf)
+                    _state.update { st ->
+                        if (st.activePreset?.index == presetIdx && st.sf2 === sf) st.copy(waveform = w) else st
+                    }
+                }
             }
         }
     }

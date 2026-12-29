@@ -31,7 +31,7 @@ object ExportPlanner {
             val fileBaseName: String,
             override val zones: List<Sf2Zone>
         ) : ExportUnit() {
-            override val isDrum: Boolean = preset.bank == 128
+            override val isDrum: Boolean = MidiTables.isDrumPreset(preset.bank, preset.name)
         }
 
         data class MergedDrums(
@@ -54,12 +54,14 @@ object ExportPlanner {
         if (!override.isNullOrEmpty()) {
             return sanitizeFolderName(override, fallback = "Instrument")
         }
+        val isDrum = MidiTables.isDrumPreset(preset.bank, preset.name)
         val raw = when {
-            preset.bank == 128 && options.mergeDrums -> "Drum Kit"
+            isDrum && options.mergeDrums && preset.program == 0 && preset.bank == 128 &&
+                (preset.name.isBlank() || MidiTables.DRUM_KITS[preset.program] == null) -> "Drum Kit"
             options.folderMode == FolderMode.PER_SF2_MODULE ->
                 Sf2Parser.primaryModuleName(sf, preset, options.useGmNames)
             options.folderMode == FolderMode.PER_GM_CATEGORY ->
-                MidiTables.gmCategory(preset.bank, preset.program)
+                MidiTables.gmCategory(preset.bank, preset.program, preset.name)
             else -> {
                 // PER_INSTRUMENT: clean preset name without bank/prog prefix so e.g. "Strings" -> "Strings/"
                 val name = Sf2Parser.presetDisplayName(preset, options.useGmNames)
@@ -120,14 +122,18 @@ object ExportPlanner {
         customFolders: Map<Int, String> = emptyMap()
     ): List<ExportUnit> {
         val units = ArrayList<ExportUnit>()
-        val drumZones = ArrayList<Sf2Zone>()
+        // Group drum presets by (bank, program) so e.g. 128:000 and 128:001 (or XG 127:xxx)
+        // ALWAYS stay counted and exported as distinct kits while same-kit split hits merge cleanly.
+        val drumGroups = LinkedHashMap<Pair<Int, Int>, MutableList<Pair<Sf2Preset, List<Sf2Zone>>>>()
 
         for (p in presets) {
             if (!selectedIndices.contains(p.index)) continue
             val zones = zonesCache[p.index] ?: Sf2Parser.zonesForPreset(sf, p)
             if (options.skipEmpty && zones.isEmpty()) continue
-            if (options.mergeDrums && p.bank == 128) {
-                drumZones.addAll(zones)
+            val isDrum = MidiTables.isDrumPreset(p.bank, p.name)
+            if (options.mergeDrums && isDrum) {
+                val key = p.bank to p.program
+                drumGroups.getOrPut(key) { ArrayList() }.add(p to zones)
                 continue
             }
             val display = Sf2Parser.presetDisplayName(p, options.useGmNames)
@@ -146,12 +152,48 @@ object ExportPlanner {
             )
         }
 
-        if (drumZones.isNotEmpty()) {
-            val drumFolder = when (options.folderMode) {
-                FolderMode.PER_GM_CATEGORY -> "Drums"
-                else -> "Drum Kit"
+        for ((key, entries) in drumGroups) {
+            val (bank, prog) = key
+            if (entries.size == 1) {
+                val (p, zones) = entries[0]
+                val display = Sf2Parser.presetDisplayName(p, options.useGmNames)
+                val module = Sf2Parser.primaryModuleName(sf, p, options.useGmNames)
+                val folder = folderForPreset(sf, p, options, customFolders)
+                val fileBase = fileNameForPreset(p, display, options.namePattern)
+                units.add(
+                    ExportUnit.MelodicPreset(
+                        preset = p,
+                        displayName = display,
+                        moduleName = module,
+                        folderName = folder,
+                        fileBaseName = fileBase,
+                        zones = zones
+                    )
+                )
+            } else {
+                val mergedZones = entries.flatMap { it.second }
+                val progStr = prog.toString().padStart(3, '0')
+                val kitLabel = if (prog == 0 && bank == 128) {
+                    "Drum Kit"
+                } else {
+                    MidiTables.DRUM_KITS[prog] ?: "Drum Kit $progStr"
+                }
+                val customOverride = entries.firstNotNullOfOrNull { customFolders[it.first.index]?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                val drumFolder = when {
+                    customOverride != null -> sanitizeFolderName(customOverride, "Drum Kit")
+                    options.folderMode == FolderMode.PER_GM_CATEGORY -> "Drums"
+                    else -> sanitizeFolderName(kitLabel, "Drum Kit")
+                }
+                val fileBase = sanitizeFileName("$bank-$progStr $kitLabel")
+                units.add(
+                    ExportUnit.MergedDrums(
+                        displayName = kitLabel,
+                        folderName = drumFolder,
+                        fileBaseName = fileBase,
+                        zones = mergedZones
+                    )
+                )
             }
-            units.add(ExportUnit.MergedDrums(folderName = drumFolder, zones = drumZones))
         }
         return units
     }
@@ -378,9 +420,10 @@ object ExportPlanner {
 
             if (options.includeReadme) {
                 val readmeText = buildString {
-                    appendLine("Convertido desde ${sf.fileName} con ClientDWP (estilo ConvertWithMoss).")
+                    appendLine("Convertido desde ${sf.fileName} con ClientDWP v1.0 (estilo ConvertWithMoss).")
                     appendLine("Estructura: cada instrumento está guardado en su propia carpeta.")
-                    appendLine("Formato: ${options.format.name}")
+                    appendLine("Formato: ${options.format.name} · Instrumentos/kits: ${units.size} · Carpetas: ${createdDirs.size}")
+                    appendLine("Modo optimizado: ${if (options.fastMode) "sí" else "no"}")
                     appendLine()
                     if (options.format == ExportFormat.DWP) {
                         appendLine("Cada .dwp es monolítico: samples embebidos en PCM float32 (tag 0x0205).")
@@ -577,21 +620,21 @@ object ExportPlanner {
                 sfzSb.append("// ${inspection.instrumentName} — convertido desde DWP\n<control>\ndefault_path=samples/\n\n<group>\n")
             }
 
+            val wavScratch = ByteArray(64 * 1024)
             usable.forEachIndexed { i, z ->
                 val pcm = z.pcm ?: return@forEachIndexed
                 val fn = "${sanitizeFileName(z.name.ifBlank { "zona_$i" })}_$i.wav"
-                val wavData = AudioProcessor.wavBytes(pcm, z.channels, z.rate.toInt().coerceAtLeast(8000))
                 val path = if (asSfz) "$folder/samples/$fn" else "$folder/$fn"
                 zos.putNextEntry(ZipEntry(path))
-                zos.write(wavData)
+                AudioProcessor.writeWavTo(zos, pcm, z.channels, z.rate.toInt().coerceAtLeast(8000), wavScratch)
                 zos.closeEntry()
                 count++
 
                 if (asSfz) {
                     sfzSb.append("\n<region>\nsample=$fn\n")
                     sfzSb.append("lokey=${z.keyLow} hikey=${z.keyHigh} pitch_keycenter=${z.root}\n")
-                    sfzSb.append("lovel=${z.velLow.coerceAtLeast(1)} hivel=${z.velHigh}\n")
-                    if (z.loopMode != 0) {
+                    sfzSb.append("lovel=${z.velLow.coerceAtLeast(0)} hivel=${z.velHigh}\n")
+                    if (z.loopMode != 0 && z.loopEnd > z.loopStart) {
                         sfzSb.append("loop_mode=${if (z.loopMode == 3) "loop_sustain" else "loop_continuous"}\n")
                         sfzSb.append("loop_start=${z.loopStart}\nloop_end=${z.loopEnd}\n")
                     }
@@ -617,15 +660,16 @@ object ExportPlanner {
         zonesCache: Map<Int, List<Sf2Zone>>,
         customFolders: Map<Int, String> = emptyMap()
     ): String {
-        val sb = StringBuilder("banco,programa,nombre,modulo,carpeta,tipo,zonas,seleccionado\n")
+        val sb = StringBuilder("banco,programa,estandar,nombre,modulo,carpeta,tipo,zonas,seleccionado\n")
         for (p in presets) {
             val name = Sf2Parser.presetDisplayName(p, options.useGmNames).replace("\"", "\"\"")
             val module = Sf2Parser.primaryModuleName(sf, p, options.useGmNames).replace("\"", "\"\"")
             val folder = folderForPreset(sf, p, options, customFolders).replace("\"", "\"\"")
             val zones = (zonesCache[p.index] ?: Sf2Parser.zonesForPreset(sf, p)).size
-            val type = if (p.bank == 128) "bateria" else "melodico"
+            val type = if (MidiTables.isDrumPreset(p.bank, p.name)) "bateria" else "melodico"
+            val std = MidiTables.bankLabel(p.bank)
             val sel = if (selectedIndices.contains(p.index)) "si" else "no"
-            sb.append("${p.bank},${p.program},\"$name\",\"$module\",\"$folder\",$type,$zones,$sel\n")
+            sb.append("${p.bank},${p.program},$std,\"$name\",\"$module\",\"$folder\",$type,$zones,$sel\n")
         }
         return sb.toString()
     }
