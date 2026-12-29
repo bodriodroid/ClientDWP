@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -167,6 +168,26 @@ private fun ClientDwpApp(
     val exportInspectorSfzLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
     ) { uri -> if (uri != null) vm.exportInspectorZip(uri, asSfz = true) }
+
+    val grantSourceFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                vm.getApplication<android.app.Application>().contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {
+                // Provider may not support persistable permissions; transient session access still works
+            }
+            vm.setSourceFolderUri(uri)
+        }
+    }
+
+    val exportBatchZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri -> if (uri != null) vm.exportBatchSourceItemsToZip(uri) }
 
     val navItems = remember(strings) {
         listOf(
@@ -369,13 +390,22 @@ private fun ClientDwpApp(
                             },
                             onExportFolders = { exportFolderLauncher.launch(null) },
                             onExportCsv = {
-                                val base = state.sf2?.fileName?.replace(Regex("""\.sf2$""", RegexOption.IGNORE_CASE), "") ?: "presets"
+                                val base = state.sf2?.fileName?.replace(Regex("""\.(sf2|sf3|sfz|nki|iso|bin|img|zip)$""", RegexOption.IGNORE_CASE), "") ?: "presets"
                                 exportCsvLauncher.launch("${sanitizeFileName(base)}_presets.csv")
                             },
                             onSaveSettingsJson = { saveSettingsLauncher.launch("clientdwp-ajustes.json") },
                             onLoadSettingsJson = { loadSettingsLauncher.launch(arrayOf("application/json", "*/*")) },
                             onClearLogs = { vm.clearLogs() },
                             onCancelBusy = { vm.cancelBusyOperation() },
+                            onGrantSourceFolder = { grantSourceFolderLauncher.launch(null) },
+                            onClearSourceFolder = { vm.clearSourceFolder() },
+                            onSourceSearchChange = { vm.setSourceSearchQuery(it) },
+                            onToggleSourceItem = { vm.toggleSourceItem(it) },
+                            onSelectAllSourceItems = { vm.selectAllSourceItems() },
+                            onSelectNoSourceItems = { vm.selectNoSourceItems() },
+                            onLoadSourceItem = { vm.loadSelectedSourceItem(it) },
+                            onBatchExportSourceZip = { exportBatchZipLauncher.launch(vm.suggestedBatchZipFileName()) },
+                            onCloseSourceSelector = { vm.closeSourceSelector() },
                             modifier = contentModifier
                         )
 

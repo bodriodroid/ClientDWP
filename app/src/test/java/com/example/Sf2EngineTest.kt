@@ -1,12 +1,16 @@
 package com.example
 
+import com.example.engine.AkaiIsoParser
 import com.example.engine.ByteArraySampleSource
 import com.example.engine.ConversionOptions
 import com.example.engine.DwpWriter
 import com.example.engine.ExportFormat
 import com.example.engine.ExportPlanner
 import com.example.engine.FolderMode
+import com.example.engine.LocalDirResolver
 import com.example.engine.MidiTables
+import com.example.engine.MultiFormatImporter
+import com.example.engine.NkiParser
 import com.example.engine.Sf2Bag
 import com.example.engine.Sf2Data
 import com.example.engine.Sf2Gen
@@ -14,13 +18,25 @@ import com.example.engine.Sf2Instrument
 import com.example.engine.Sf2Parser
 import com.example.engine.Sf2Preset
 import com.example.engine.Sf2Sample
+import com.example.engine.Sf2Writer
+import com.example.engine.Sf3Decoder
+import com.example.engine.SfzParser
+import com.example.engine.SourceFormat
+import com.example.engine.WavDecoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 class Sf2EngineTest {
 
@@ -248,7 +264,7 @@ class Sf2EngineTest {
         )
         val oldLocale = java.util.Locale.getDefault()
         val sfzText = try {
-            java.util.Locale.setDefault(java.util.Locale("es", "ES"))
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("es-ES"))
             String(DwpWriter.makeSfzText("Test", listOf(z), sf, ConversionOptions(), listOf("a.wav")), Charsets.UTF_8)
         } finally {
             java.util.Locale.setDefault(oldLocale)
@@ -321,5 +337,340 @@ class Sf2EngineTest {
         val badZone = z.copy(startOff = 999999)
         val (bStart, bEnd) = com.example.engine.AudioProcessor.computeZoneBounds(badZone, sf, trimSilence = false)
         assertTrue(bStart in 0 until frames && bEnd in (bStart + 1)..frames)
+    }
+
+    private fun buildTestWavBytes(frames: Int = 512, rate: Int = 44100, channels: Int = 1): ByteArray {
+        val dataSize = frames * channels * 2
+        val bb = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("RIFF".toByteArray(Charsets.ISO_8859_1))
+        bb.putInt(36 + dataSize)
+        bb.put("WAVE".toByteArray(Charsets.ISO_8859_1))
+        bb.put("fmt ".toByteArray(Charsets.ISO_8859_1))
+        bb.putInt(16)
+        bb.putShort(1) // PCM
+        bb.putShort(channels.toShort())
+        bb.putInt(rate)
+        bb.putInt(rate * channels * 2)
+        bb.putShort((channels * 2).toShort())
+        bb.putShort(16)
+        bb.put("data".toByteArray(Charsets.ISO_8859_1))
+        bb.putInt(dataSize)
+        for (i in 0 until frames) {
+            val s = (kotlin.math.sin(i * 0.1) * 16000.0).toInt().toShort()
+            for (c in 0 until channels) bb.putShort(s)
+        }
+        return bb.array()
+    }
+
+    @Test
+    fun sf2Writer_roundTripProducesValidParseableSf2() {
+        val demo = Sf2Parser.makeDemoSf2()
+        val preset = Sf2Parser.usablePresets(demo).first { it.name == "Strings" }
+        val zones = Sf2Parser.zonesForPreset(demo, preset)
+        val sf2Bytes = Sf2Writer.buildSingleSf2("Strings", 0, 48, zones, demo, ConversionOptions())
+        assertEquals("RIFF", String(sf2Bytes, 0, 4, Charsets.ISO_8859_1))
+        assertEquals("sfbk", String(sf2Bytes, 8, 4, Charsets.ISO_8859_1))
+
+        val tmp = File.createTempFile("rt_test_", ".sf2")
+        try {
+            tmp.writeBytes(sf2Bytes)
+            Sf2Parser.parseFile(tmp, "Strings.sf2").use { reparsed ->
+                val pList = Sf2Parser.usablePresets(reparsed)
+                assertEquals(1, pList.size)
+                assertEquals("Strings", pList.first().name)
+                assertEquals(48, pList.first().program)
+                assertTrue(Sf2Parser.zonesForPreset(reparsed, pList.first()).isNotEmpty())
+            }
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun wavDecoder_andSfzParser_loadLocalDirIntoSf2AndExportDwp() {
+        val dir = Files.createTempDirectory("sfz_test_").toFile()
+        try {
+            val samplesDir = File(dir, "samples").apply { mkdirs() }
+            val wavBytes = buildTestWavBytes(frames = 600, rate = 44100, channels = 2)
+            File(samplesDir, "lead.wav").writeBytes(wavBytes)
+
+            val decoded = WavDecoder.decode(wavBytes)
+            assertEquals(2, decoded.channels)
+            assertEquals(600, decoded.frames)
+
+            File(dir, "Lead.sfz").writeText(
+                """
+                <control>
+                default_path=samples/
+                <group>
+                ampeg_attack=0.02
+                ampeg_release=0.4
+                <region>
+                sample=lead.wav
+                lokey=48 hikey=72 pitch_keycenter=c4
+                loop_mode=loop_continuous loop_start=100 loop_end=500
+                """.trimIndent(),
+                Charsets.UTF_8
+            )
+
+            val resolver = LocalDirResolver(dir)
+            val sf = SfzParser.loadSfzAsSf2("Lead.sfz", resolver, "Lead")
+            val presets = Sf2Parser.usablePresets(sf)
+            assertEquals(1, presets.size)
+            val zones = Sf2Parser.zonesForPreset(sf, presets.first())
+            assertEquals(1, zones.size)
+            assertEquals(60, zones.first().root)
+            assertEquals(48, zones.first().keyLow)
+            assertEquals(72, zones.first().keyHigh)
+
+            val dwp = DwpWriter.makeDwp("Lead", zones, sf, ConversionOptions())
+            assertEquals("DwPr", String(dwp, 0, 4, Charsets.ISO_8859_1))
+            assertEquals(2, DwpWriter.inspectDwp(dwp, "Lead.dwp").zones.first().channels)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sf3Decoder_withTestOggHook_decodesVorbisFlagAndRelativeLoops() {
+        val demo = Sf2Parser.makeDemoSf2()
+        val preset = Sf2Parser.usablePresets(demo).first()
+        val zones = Sf2Parser.zonesForPreset(demo, preset)
+        val rawSf2 = Sf2Writer.buildSingleSf2("OggTest", 0, 0, zones, demo, ConversionOptions())
+        // Flip first sample's sfSampleType bit 0x10 and replace with fake Ogg marker in shdr
+        val sf3File = File.createTempFile("sf3_test_", ".sf3")
+        val tmpDir = Files.createTempDirectory("sf3_out_").toFile()
+        try {
+            // Locate "shdr" chunk inside rawSf2
+            var shdrPos = -1
+            for (i in 0 until rawSf2.size - 8) {
+                if (rawSf2[i] == 's'.code.toByte() && rawSf2[i + 1] == 'h'.code.toByte() &&
+                    rawSf2[i + 2] == 'd'.code.toByte() && rawSf2[i + 3] == 'r'.code.toByte()
+                ) {
+                    shdrPos = i + 8
+                    break
+                }
+            }
+            assertTrue("shdr chunk should exist", shdrPos > 0)
+            val bb = ByteBuffer.wrap(rawSf2).order(ByteOrder.LITTLE_ENDIAN)
+            // Rewrite sample 0 as Vorbis byte offsets 0..64 with relative loop 10..200
+            bb.putInt(shdrPos + 20, 0)
+            bb.putInt(shdrPos + 24, 64)
+            bb.putInt(shdrPos + 28, 10)
+            bb.putInt(shdrPos + 32, 200)
+            bb.putShort(shdrPos + 44, (bb.getShort(shdrPos + 44).toInt() or 0x10).toShort())
+            sf3File.writeBytes(rawSf2)
+
+            assertTrue(Sf3Decoder.hasVorbisMagic(sf3File))
+            val fakePcm = ShortArray(400) { (it * 20).toShort() }
+            Sf3Decoder.testOggDecoder = { _, rate ->
+                Sf3Decoder.DecodedOgg(fakePcm, rate, 1)
+            }
+            val decoded = Sf3Decoder.decodeSf3File(sf3File, "OggTest.sf3", tmpDir)
+            decoded.use {
+                assertFalse(Sf3Decoder.isSf3(it))
+                val s0 = it.samples.first()
+                assertEquals(400, s0.end - s0.start)
+                assertEquals(s0.start + 10, s0.loopStart)
+                assertEquals(s0.start + 200, s0.loopEnd)
+            }
+        } finally {
+            Sf3Decoder.testOggDecoder = null
+            sf3File.delete()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nkiParser_readsZlibKontaktXml_andRejectsEncryptedHsinHeader() {
+        val hsinHeader = ByteArray(128).also {
+            "hsin_encrypted_kontakt_v7".toByteArray(Charsets.ISO_8859_1).copyInto(it)
+        }
+        val encDet = NkiParser.detect(hsinHeader)
+        assertTrue(encDet is NkiParser.FormatDetection.UnsupportedModern)
+
+        val dir = Files.createTempDirectory("nki_test_").toFile()
+        try {
+            File(dir, "piano.wav").writeBytes(buildTestWavBytes(frames = 400, rate = 44100, channels = 1))
+            val xml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <K4_Instrument name="OldPiano">
+                    <Zone file="piano.wav" lowKey="36" highKey="84" rootKey="60" lowVelocity="1" highVelocity="127" />
+                </K4_Instrument>
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+            // Wrap XML after 16-byte header with zlib compression (Kontakt 1–4.1 style)
+            val deflater = Deflater()
+            deflater.setInput(xml)
+            deflater.finish()
+            val compOut = ByteArrayOutputStream()
+            val buf = ByteArray(1024)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                compOut.write(buf, 0, n)
+            }
+            deflater.end()
+            val fakeNki = ByteArray(16) + compOut.toByteArray()
+
+            val det = NkiParser.detect(fakeNki)
+            assertTrue("Expected zlib XML to be readable", det is NkiParser.FormatDetection.ReadableXml)
+            val sf = NkiParser.loadNkiAsSf2(fakeNki, "OldPiano.nki", LocalDirResolver(dir))
+            assertEquals(1, Sf2Parser.usablePresets(sf).size)
+            assertEquals(1, Sf2Parser.zonesForPreset(sf, Sf2Parser.usablePresets(sf).first()).size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun akaiIsoParser_indexesSyntheticPartitionAndConvertsProgramToSf2AndDwp() {
+        val blockSize = AkaiIsoParser.BLOCK_SIZE
+        val totalBlocks = 10
+        val img = ByteArray(totalBlocks * blockSize)
+        val bb = ByteBuffer.wrap(img).order(ByteOrder.LITTLE_ENDIAN)
+
+        fun encodeAkaiName(name: String, dstOff: Int) {
+            val padded = name.uppercase().padEnd(12, ' ').take(12)
+            for (i in 0 until 12) {
+                val c = padded[i]
+                img[dstOff + i] = when (c) {
+                    in '0'..'9' -> (c - '0').toByte()
+                    ' ' -> 10
+                    in 'A'..'Z' -> (11 + (c - 'A')).toByte()
+                    else -> 10
+                }
+            }
+        }
+
+        // Partition header at block 0: size in blocks
+        bb.putShort(0, totalBlocks.toShort())
+        // Volume dir entry 0 at 0x00CA -> type=1, startBlock=1
+        encodeAkaiName("VOL1", 0x00CA)
+        bb.putShort(0x00CA + 12, 1)
+        bb.putShort(0x00CA + 14, 1)
+
+        // FAT EOF markers for blocks 1, 2, 3
+        bb.putShort(0x070A + 1 * 2, 0x8000.toShort())
+        bb.putShort(0x070A + 2 * 2, 0x8000.toShort())
+        bb.putShort(0x070A + 3 * 2, 0x8000.toShort())
+
+        // Volume directory at block 1: 2 entries (program in block 2, sample in block 3)
+        val dirOff = 1 * blockSize
+        encodeAkaiName("AKAI PIANO", dirOff)
+        img[dirOff + 16] = 0x70.toByte() // S1000 program
+        val progLen = 150 + 150
+        img[dirOff + 17] = (progLen and 0xFF).toByte()
+        img[dirOff + 18] = ((progLen shr 8) and 0xFF).toByte()
+        img[dirOff + 19] = ((progLen shr 16) and 0xFF).toByte()
+        bb.putShort(dirOff + 20, 2)
+
+        val sampEntryOff = dirOff + 24
+        encodeAkaiName("PIANO C3", sampEntryOff)
+        img[sampEntryOff + 16] = 0x73.toByte() // S1000 sample
+        val sampFrames = 500
+        val sampLen = 150 + sampFrames * 2
+        img[sampEntryOff + 17] = (sampLen and 0xFF).toByte()
+        img[sampEntryOff + 18] = ((sampLen shr 8) and 0xFF).toByte()
+        img[sampEntryOff + 19] = ((sampLen shr 16) and 0xFF).toByte()
+        bb.putShort(sampEntryOff + 20, 3)
+
+        // Program data at block 2 (150-byte header + 150-byte keygroup 0)
+        val pOff = 2 * blockSize
+        img[pOff + 42] = 1 // 1 keygroup
+        val kgOff = pOff + 150
+        img[kgOff + 3] = 24 // keyLow
+        img[kgOff + 4] = 96 // keyHigh
+        img[kgOff + 12] = 5 // atk
+        img[kgOff + 14] = 80 // sus
+        encodeAkaiName("PIANO C3", kgOff + 34)
+        img[kgOff + 34 + 12] = 1
+        img[kgOff + 34 + 13] = 127
+
+        // Sample data at block 3 (150-byte header + PCM16)
+        val sOff = 3 * blockSize
+        img[sOff + 2] = 60 // root C4
+        encodeAkaiName("PIANO C3", sOff + 3)
+        bb.putInt(sOff + 26, sampFrames)
+        bb.putInt(sOff + 30, 0)
+        bb.putInt(sOff + 34, sampFrames)
+        bb.putShort(sOff + 138, 44100.toShort())
+        for (i in 0 until sampFrames) {
+            bb.putShort(sOff + 150 + i * 2, (i * 15).toShort())
+        }
+
+        val isoFile = File.createTempFile("akai_test_", ".iso")
+        try {
+            isoFile.writeBytes(img)
+            val idx = AkaiIsoParser.indexDisc(isoFile)
+            assertEquals(1, idx.volumes.size)
+            assertEquals(1, idx.programs.size)
+            assertEquals(1, idx.samples.size)
+            assertEquals("AKAI PIANO", idx.programs.first().name)
+
+            val sf = AkaiIsoParser.loadProgramsAsSf2(isoFile, idx, setOf(0), "disc.iso")
+            val presets = Sf2Parser.usablePresets(sf)
+            assertEquals(1, presets.size)
+            val zones = Sf2Parser.zonesForPreset(sf, presets.first())
+            assertEquals(1, zones.size)
+            val sf2Bytes = Sf2Writer.buildSingleSf2("AKAI PIANO", 0, 0, zones, sf, ConversionOptions())
+            assertEquals("sfbk", String(sf2Bytes, 8, 4, Charsets.ISO_8859_1))
+            val dwp = DwpWriter.makeDwp("AKAI PIANO", zones, sf, ConversionOptions())
+            assertEquals("DwPr", String(dwp, 0, 4, Charsets.ISO_8859_1))
+        } finally {
+            isoFile.delete()
+        }
+    }
+
+    @Test
+    fun multiFormatImporter_scansZipAndBatchConvertsSelectedEntries() {
+        val demo = Sf2Parser.makeDemoSf2()
+        val presets = Sf2Parser.usablePresets(demo)
+        val p1 = presets.first { it.name == "Strings" }
+        val p2 = presets.first { it.name == "Grand Piano" }
+        val sf2A = Sf2Writer.buildSingleSf2("Strings", 0, 48, Sf2Parser.zonesForPreset(demo, p1), demo, ConversionOptions())
+        val sf2B = Sf2Writer.buildSingleSf2("Grand Piano", 0, 0, Sf2Parser.zonesForPreset(demo, p2), demo, ConversionOptions())
+
+        val packZip = File.createTempFile("pack_test_", ".zip")
+        val tmpDir = Files.createTempDirectory("batch_tmp_").toFile()
+        try {
+            ZipOutputStream(packZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("Strings/Strings.sf2"))
+                zos.write(sf2A)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("Pianos/Grand.sf2"))
+                zos.write(sf2B)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("__MACOSX/._ignore.sf2"))
+                zos.write(byteArrayOf(1, 2, 3))
+                zos.closeEntry()
+            }
+
+            val items = MultiFormatImporter.scanZip(packZip)
+            assertEquals(2, items.size)
+            assertTrue(items.all { it.format == SourceFormat.SF2 })
+
+            val outZip = ByteArrayOutputStream()
+            val exportedCount = MultiFormatImporter.batchConvertToZip(
+                outputStream = outZip,
+                items = items,
+                loader = { item -> MultiFormatImporter.loadItemFromZip(packZip, item, tmpDir) },
+                options = ConversionOptions(format = ExportFormat.DWP),
+                tempDir = tmpDir
+            ) { _, _, _ -> }
+            assertEquals(2, exportedCount)
+
+            val entries = mutableListOf<String>()
+            ZipInputStream(ByteArrayInputStream(outZip.toByteArray())).use { zis ->
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    entries.add(e.name)
+                }
+            }
+            assertTrue("Expected Strings pack DWP in $entries", entries.any { it.startsWith("Strings/") && it.endsWith(".dwp") })
+            assertTrue("Expected Grand pack DWP in $entries", entries.any { it.startsWith("Grand/") && it.endsWith(".dwp") })
+        } finally {
+            packZip.delete()
+            tmpDir.deleteRecursively()
+        }
     }
 }

@@ -91,7 +91,7 @@ object ExportPlanner {
                     val paddedFrames = ((frames + 511L) / 512L) * 512L + 512L
                     paddedFrames * channels * 4L + 1024L
                 }
-                ExportFormat.SFZ, ExportFormat.WAV -> frames * channels * 2L + 64L
+                ExportFormat.SFZ, ExportFormat.WAV, ExportFormat.SF2 -> frames * channels * 2L + 128L
             }
         }
         return total
@@ -256,6 +256,7 @@ object ExportPlanner {
                 }
                 when (options.format) {
                     ExportFormat.DWP -> files.add("$baseName.dwp")
+                    ExportFormat.SF2 -> files.add("$baseName.sf2")
                     ExportFormat.SFZ -> {
                         files.add("$baseName.sfz")
                         files.add("samples/ (${u.zones.size} .wav)")
@@ -362,6 +363,15 @@ object ExportPlanner {
                         DwpWriter.writeDwpTo(zos, u.displayName, u.zones, sf, options, useScratch, isCancelled)
                         zos.closeEntry()
                         fileCount++
+                        onProgress(idx + 1, total, "$dir/$fn (${u.zones.size} zonas)")
+                    }
+                    ExportFormat.SF2 -> {
+                        val fn = uniqueName(dir, "$baseName.sf2")
+                        ensureDir(dir)
+                        val bank = if (u is ExportUnit.MelodicPreset) u.preset.bank else 128
+                        val prog = if (u is ExportUnit.MelodicPreset) u.preset.program else 0
+                        val sf2Bytes = Sf2Writer.buildSingleSf2(u.displayName, bank, prog, u.zones, sf, options)
+                        writeFile("$dir/$fn", sf2Bytes)
                         onProgress(idx + 1, total, "$dir/$fn (${u.zones.size} zonas)")
                     }
                     ExportFormat.SFZ -> {
@@ -550,6 +560,14 @@ object ExportPlanner {
                     } ?: throw IllegalStateException("No se pudo abrir $baseName.dwp para escritura")
                     fileCount++
                     onProgress(idx + 1, total, "$relDir/$baseName.dwp")
+                }
+                ExportFormat.SF2 -> {
+                    val bank = if (u is ExportUnit.MelodicPreset) u.preset.bank else 128
+                    val prog = if (u is ExportUnit.MelodicPreset) u.preset.program else 0
+                    val sf2Bytes = Sf2Writer.buildSingleSf2(u.displayName, bank, prog, u.zones, sf, options)
+                    writeDoc(dirUri, "$baseName.sf2", "application/octet-stream", sf2Bytes)
+                    fileCount++
+                    onProgress(idx + 1, total, "$relDir/$baseName.sf2")
                 }
                 ExportFormat.SFZ -> {
                     val samplesUri = getOrCreateDir("$relDir/samples")

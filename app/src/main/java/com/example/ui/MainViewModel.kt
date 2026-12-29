@@ -2,10 +2,12 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.SettingsStore
+import com.example.engine.AkaiIsoParser
 import com.example.engine.AppLanguage
 import com.example.engine.ConversionOptions
 import com.example.engine.DwpInspectionResult
@@ -17,14 +19,21 @@ import com.example.engine.FolderPreview
 import com.example.engine.MidiFileInfo
 import com.example.engine.MidiParser
 import com.example.engine.MidiTables
+import com.example.engine.MultiFormatImporter
 import com.example.engine.NamePattern
+import com.example.engine.NkiParser
 import com.example.engine.PresetFilter
 import com.example.engine.PresetSummary
 import com.example.engine.QueuedSf2
+import com.example.engine.SafTreeResolver
+import com.example.engine.SelectableSourceItem
 import com.example.engine.Sf2Data
 import com.example.engine.Sf2Parser
 import com.example.engine.Sf2Preset
 import com.example.engine.Sf2Zone
+import com.example.engine.Sf3Decoder
+import com.example.engine.SfzParser
+import com.example.engine.SourceFormat
 import com.example.engine.SynthAudioEngine
 import com.example.engine.WaveformPreview
 import com.example.engine.sanitizeFileName
@@ -87,8 +96,15 @@ data class MainUiState(
     val busyDetail: String = "",
     val progressDone: Int = 0,
     val progressTotal: Int = 0,
-    val logs: List<String> = listOf("ClientDWP listo. Carga un .sf2 o genera el SF2 de demostración."),
-    val statusBanner: String? = null
+    val logs: List<String> = listOf("ClientDWP listo. Carga SF2, SF3, SFZ, NKI, ISO o ZIP, o genera el SF2 demo."),
+    val statusBanner: String? = null,
+    // Multi-format container & SAF folder access
+    val sourceFolderUri: String? = null,
+    val sourceFolderName: String? = null,
+    val sourceContainerKind: SourceFormat? = null,
+    val sourceContainerName: String? = null,
+    val sourceItems: List<SelectableSourceItem> = emptyList(),
+    val sourceSearchQuery: String = ""
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -102,6 +118,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var zonesCache: Map<Int, List<Sf2Zone>> = emptyMap()
     private var moduleNamesCache: Map<Int, String> = emptyMap()
     private var activeSf2CacheFile: File? = null
+    private var activeZipFile: File? = null
+    private var activeIsoFile: File? = null
+    private var activeAkaiIndex: AkaiIsoParser.DiscIndex? = null
+    private var activeSafResolver: SafTreeResolver? = null
     private var highlightClearJob: Job? = null
     private var activeJob: Job? = null
     @Volatile private var cancelRequested = false
@@ -127,6 +147,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.value.sf2?.close()
         activeSf2CacheFile?.delete()
         activeSf2CacheFile = null
+        activeZipFile?.delete()
+        activeZipFile = null
+        activeIsoFile?.delete()
+        activeIsoFile = null
         synth.release()
         super.onCleared()
     }
@@ -273,24 +297,479 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadSf2FromUri(uri: Uri) {
         val ctx = getApplication<Application>()
         val name = queryFileName(ctx, uri) ?: "soundfont.sf2"
-        val currentSf = _state.value.sf2
-        if (currentSf != null && !_state.value.isBusy &&
-            !name.equals(currentSf.fileName, ignoreCase = true)
-        ) {
-            _state.update { s ->
-                s.copy(
-                    queue = s.queue + QueuedSf2(name, uri.toString()),
-                    statusBanner = "En cola: $name (toca la insignia para cargar ya)"
-                )
+        val fmt = MultiFormatImporter.detectFormat(name) ?: SourceFormat.SF2
+        when (fmt) {
+            SourceFormat.ZIP -> {
+                openZipContainer(uri, name)
+                return
             }
-            appendLog("En cola: $name (${_state.value.queue.size} en espera)")
-            return
+            SourceFormat.AKAI_ISO -> {
+                openAkaiIsoContainer(uri, name)
+                return
+            }
+            SourceFormat.SFZ -> {
+                openStandaloneSfz(uri, name)
+                return
+            }
+            SourceFormat.NKI -> {
+                openStandaloneNki(uri, name)
+                return
+            }
+            SourceFormat.SF3 -> {
+                loadSf3Immediate(uri, name)
+                return
+            }
+            SourceFormat.SF2 -> {
+                val currentSf = _state.value.sf2
+                if (currentSf != null && !_state.value.isBusy &&
+                    !name.equals(currentSf.fileName, ignoreCase = true)
+                ) {
+                    _state.update { s ->
+                        s.copy(
+                            queue = s.queue + QueuedSf2(name, uri.toString()),
+                            statusBanner = "En cola: $name (toca la insignia para cargar ya)"
+                        )
+                    }
+                    appendLog("En cola: $name (${_state.value.queue.size} en espera)")
+                    return
+                }
+                loadSf2Immediate(uri, name)
+            }
         }
-        loadSf2Immediate(uri, name)
     }
 
     fun loadNextQueuedNow() {
         advanceQueueIfAny()
+    }
+
+    // --- Multi-format containers & SAF folder access ---
+
+    fun setSourceSearchQuery(query: String) {
+        _state.update { it.copy(sourceSearchQuery = query) }
+    }
+
+    fun toggleSourceItem(id: String) {
+        _state.update { s ->
+            s.copy(sourceItems = s.sourceItems.map { if (it.id == id) it.copy(selected = !it.selected) else it })
+        }
+    }
+
+    fun selectAllSourceItems() {
+        _state.update { s ->
+            val q = s.sourceSearchQuery.trim().lowercase(Locale.getDefault())
+            s.copy(sourceItems = s.sourceItems.map { item ->
+                if (q.isEmpty() || item.displayName.lowercase(Locale.getDefault()).contains(q) ||
+                    item.relativePath.lowercase(Locale.getDefault()).contains(q)
+                ) item.copy(selected = true) else item
+            })
+        }
+    }
+
+    fun selectNoSourceItems() {
+        _state.update { s ->
+            s.copy(sourceItems = s.sourceItems.map { it.copy(selected = false) })
+        }
+    }
+
+    fun closeSourceSelector() {
+        _state.update { it.copy(sourceItems = emptyList(), sourceContainerKind = null, sourceContainerName = null, sourceSearchQuery = "") }
+    }
+
+    fun setSourceFolderUri(uri: Uri) {
+        val ctx = getApplication<Application>()
+        val docId = try { DocumentsContract.getTreeDocumentId(uri) } catch (_: Exception) { uri.lastPathSegment.orEmpty() }
+        val folderName = docId.substringAfter(':').substringAfterLast('/').ifBlank { "Carpeta" }
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = folderName) }
+            try {
+                val (resolver, items) = withContext(Dispatchers.IO) {
+                    val r = SafTreeResolver(ctx, uri)
+                    r to MultiFormatImporter.scanSafFolder(r)
+                }
+                activeSafResolver = resolver
+                _state.update {
+                    it.copy(
+                        sourceFolderUri = uri.toString(),
+                        sourceFolderName = folderName,
+                        sourceContainerKind = null,
+                        sourceContainerName = folderName,
+                        sourceItems = items,
+                        sourceSearchQuery = "",
+                        statusBanner = if (items.isNotEmpty()) {
+                            "Carpeta '$folderName': ${items.size} archivo(s) convertible(s)."
+                        } else {
+                            "Carpeta '$folderName' vinculada (sin SFZ/NKI/SF2 en la raíz)."
+                        }
+                    )
+                }
+                appendLog("Carpeta concedida: $folderName (${items.size} archivo(s) detectado(s)).")
+            } catch (e: Exception) {
+                appendLog("ERROR carpeta: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error leyendo carpeta: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "") }
+            }
+        }
+    }
+
+    fun clearSourceFolder() {
+        val wasFolder = _state.value.sourceContainerKind == null
+        activeSafResolver = null
+        _state.update {
+            it.copy(
+                sourceFolderUri = null,
+                sourceFolderName = null,
+                sourceItems = if (wasFolder) emptyList() else it.sourceItems,
+                sourceContainerName = if (wasFolder) null else it.sourceContainerName
+            )
+        }
+        appendLog("Permiso de carpeta SFZ/NKI desvinculado.")
+    }
+
+    private fun openZipContainer(uri: Uri, name: String) {
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = name, progressDone = 0, progressTotal = 0) }
+            try {
+                val (zipFile, items) = withContext(Dispatchers.IO) {
+                    val ctx = getApplication<Application>()
+                    val target = File(ctx.cacheDir, "active_pack_${System.currentTimeMillis()}.zip")
+                    copyUriToFile(ctx, uri, target, name)
+                    val found = MultiFormatImporter.scanZip(target)
+                    target to found
+                }
+                activeZipFile?.delete()
+                activeZipFile = zipFile
+                _state.update {
+                    it.copy(
+                        sourceContainerKind = SourceFormat.ZIP,
+                        sourceContainerName = name,
+                        sourceItems = items,
+                        sourceSearchQuery = "",
+                        statusBanner = if (items.isNotEmpty()) {
+                            "ZIP abierto: ${items.size} archivo(s) listo(s) para seleccionar."
+                        } else {
+                            "Este ZIP no contiene .sf2, .sf3, .sfz ni .nki."
+                        }
+                    )
+                }
+                appendLog("ZIP escaneado: $name (${items.size} archivo(s) convertible(s)).")
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Carga cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR ZIP: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error ZIP: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "", progressDone = 0, progressTotal = 0) }
+            }
+        }
+    }
+
+    private fun openAkaiIsoContainer(uri: Uri, name: String) {
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = name, progressDone = 0, progressTotal = 0) }
+            try {
+                val (isoFile, idx, items) = withContext(Dispatchers.IO) {
+                    val ctx = getApplication<Application>()
+                    val target = File(ctx.cacheDir, "active_iso_${System.currentTimeMillis()}.iso")
+                    copyUriToFile(ctx, uri, target, name)
+                    val disc = AkaiIsoParser.indexDisc(target)
+                    Triple(target, disc, MultiFormatImporter.itemsFromAkaiIndex(disc))
+                }
+                activeIsoFile?.delete()
+                activeIsoFile = isoFile
+                activeAkaiIndex = idx
+                appendLog("Akai ISO: ${idx.volumes.size} vol, ${idx.programs.size} programas, ${idx.samples.size} samples.")
+                if (items.isNotEmpty()) {
+                    _state.update {
+                        it.copy(
+                            sourceContainerKind = SourceFormat.AKAI_ISO,
+                            sourceContainerName = name,
+                            sourceItems = items,
+                            sourceSearchQuery = "",
+                            statusBanner = "ISO Akai: ${items.size} programa(s) encontrado(s)."
+                        )
+                    }
+                } else {
+                    val sf = withContext(Dispatchers.IO) {
+                        AkaiIsoParser.loadProgramsAsSf2(isoFile, idx, null, name) { cancelRequested }
+                    }
+                    applyLoadedSf2(sf)
+                }
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Carga cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR ISO Akai: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error ISO: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "", progressDone = 0, progressTotal = 0) }
+            }
+        }
+    }
+
+    private fun openStandaloneSfz(uri: Uri, name: String) {
+        val resolver = activeSafResolver
+        if (resolver == null) {
+            val msg = "Primero pulsa 'Carpeta SFZ / NKI' y otorga permiso a la carpeta con los samples."
+            appendLog(msg)
+            _state.update { it.copy(statusBanner = msg) }
+            return
+        }
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = name) }
+            try {
+                val sf = withContext(Dispatchers.IO) {
+                    val matched = resolver.listFiles().firstOrNull {
+                        it.substringAfterLast('/').equals(name, ignoreCase = true)
+                    }
+                    if (matched != null) {
+                        SfzParser.loadSfzAsSf2(matched, resolver, name.substringBeforeLast('.')) { cancelRequested || !isActive }
+                    } else {
+                        val text = String(readUriBytes(getApplication(), uri), Charsets.UTF_8)
+                        val tmpDir = File(getApplication<Application>().cacheDir, "sfz_inline").apply { mkdirs() }
+                        val tmpSfz = File(tmpDir, name).apply { writeText(text, Charsets.UTF_8) }
+                        try {
+                            SfzParser.loadSfzAsSf2(
+                                sfzRelativePath = tmpSfz.name,
+                                resolver = object : com.example.engine.SampleFileResolver {
+                                    override fun listFiles() = resolver.listFiles()
+                                    override fun openStream(relativePath: String) =
+                                        if (relativePath.equals(tmpSfz.name, true)) tmpSfz.inputStream()
+                                        else resolver.openStream(relativePath)
+                                },
+                                displayName = name.substringBeforeLast('.'),
+                                isCancelled = { cancelRequested || !isActive }
+                            )
+                        } finally {
+                            tmpSfz.delete()
+                        }
+                    }
+                }
+                applyLoadedSf2(sf)
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Carga cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR SFZ: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error SFZ: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "") }
+            }
+        }
+    }
+
+    private fun openStandaloneNki(uri: Uri, name: String) {
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = name) }
+            try {
+                val bytes = withContext(Dispatchers.IO) { readUriBytes(getApplication(), uri) }
+                val det = NkiParser.detect(bytes)
+                if (det is NkiParser.FormatDetection.UnsupportedModern) {
+                    appendLog("NKI ($name): ${det.reason}")
+                    _state.update { it.copy(statusBanner = det.reason) }
+                    return@launch
+                }
+                val resolver = activeSafResolver
+                if (resolver == null) {
+                    val msg = "NKI legible detectado. Pulsa 'Carpeta SFZ / NKI' para dar permiso a la carpeta de sus WAV."
+                    appendLog(msg)
+                    _state.update { it.copy(statusBanner = msg) }
+                    return@launch
+                }
+                val sf = withContext(Dispatchers.IO) {
+                    NkiParser.loadNkiAsSf2(bytes, name, resolver) { cancelRequested || !isActive }
+                }
+                applyLoadedSf2(sf)
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Carga cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR NKI: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error NKI: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "") }
+            }
+        }
+    }
+
+    private fun loadSf3Immediate(uri: Uri, name: String) {
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = name, progressDone = 0, progressTotal = 0) }
+            try {
+                val sf = withContext(Dispatchers.IO) {
+                    val ctx = getApplication<Application>()
+                    val tmpSf3 = File(ctx.cacheDir, "active_sf3_${System.currentTimeMillis()}.sf3")
+                    copyUriToFile(ctx, uri, tmpSf3, name)
+                    try {
+                        Sf3Decoder.decodeSf3File(
+                            sf3File = tmpSf3,
+                            displayName = name,
+                            tempDir = ctx.cacheDir,
+                            isCancelled = { cancelRequested || !isActive }
+                        ) { done, total ->
+                            val detail = stringsFor(_state.value.language).decodingSf3Fmt(done, total)
+                            _state.update { st -> st.copy(progressDone = done, progressTotal = total, busyDetail = detail) }
+                        }
+                    } finally {
+                        tmpSf3.delete()
+                    }
+                }
+                applyLoadedSf2(sf)
+                appendLog("SF3 decodificado (Ogg Vorbis → PCM16) correctamente.")
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Carga cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR SF3: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error SF3: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "", progressDone = 0, progressTotal = 0) }
+            }
+        }
+    }
+
+    fun loadSelectedSourceItem(item: SelectableSourceItem) {
+        val kind = _state.value.sourceContainerKind
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = item.displayName, progressDone = 0, progressTotal = 0) }
+            try {
+                val (sf, backing) = withContext(Dispatchers.IO) {
+                    val tmpDir = getApplication<Application>().cacheDir
+                    when (kind) {
+                        SourceFormat.ZIP -> {
+                            val zf = activeZipFile ?: throw IllegalStateException("El archivo ZIP ya no está disponible")
+                            MultiFormatImporter.loadItemFromZip(zf, item, tmpDir, { cancelRequested || !isActive }) { d, t ->
+                                val detail = stringsFor(_state.value.language).decodingSf3Fmt(d, t)
+                                _state.update { st -> st.copy(progressDone = d, progressTotal = t, busyDetail = detail) }
+                            }
+                        }
+                        SourceFormat.AKAI_ISO -> {
+                            val iso = activeIsoFile ?: throw IllegalStateException("El archivo ISO ya no está disponible")
+                            val idx = activeAkaiIndex ?: throw IllegalStateException("Índice Akai no disponible")
+                            AkaiIsoParser.loadProgramsAsSf2(iso, idx, setOf(item.isoProgramIndex), item.displayName) {
+                                cancelRequested || !isActive
+                            } to null
+                        }
+                        else -> {
+                            val resolver = activeSafResolver ?: throw IllegalStateException("Concede permiso a la carpeta primero")
+                            MultiFormatImporter.loadItemFromSaf(resolver, item, tmpDir, { cancelRequested || !isActive }) { d, t ->
+                                val detail = stringsFor(_state.value.language).decodingSf3Fmt(d, t)
+                                _state.update { st -> st.copy(progressDone = d, progressTotal = t, busyDetail = detail) }
+                            }
+                        }
+                    }
+                }
+                applyLoadedSf2(sf, backing)
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Carga cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR cargando ${item.displayName}: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "", progressDone = 0, progressTotal = 0) }
+            }
+        }
+    }
+
+    fun suggestedBatchZipFileName(): String {
+        val raw = _state.value.sourceContainerName ?: "batch"
+        val base = sanitizeFileName(raw.replace(Regex("""\.(sf2|sf3|sfz|nki|iso|bin|img|zip)$""", RegexOption.IGNORE_CASE), ""), "batch")
+        return "${base}_${_state.value.options.format.name}_batch.zip"
+    }
+
+    fun exportBatchSourceItemsToZip(uri: Uri) {
+        val s = _state.value
+        val selected = s.sourceItems.filter { it.selected }
+        if (selected.isEmpty()) {
+            _state.update { it.copy(statusBanner = stringsFor(it.language).selectAtLeastOne) }
+            return
+        }
+        val kind = s.sourceContainerKind
+        cancelRequested = false
+        activeJob = viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, busyDetail = "", progressDone = 0, progressTotal = selected.size) }
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val tmpDir = getApplication<Application>().cacheDir
+                    val loader: (SelectableSourceItem) -> Pair<Sf2Data, File?> = { item ->
+                        when (kind) {
+                            SourceFormat.ZIP -> {
+                                val zf = activeZipFile ?: throw IllegalStateException("ZIP no disponible")
+                                MultiFormatImporter.loadItemFromZip(zf, item, tmpDir, { cancelRequested || !isActive })
+                            }
+                            SourceFormat.AKAI_ISO -> {
+                                val iso = activeIsoFile ?: throw IllegalStateException("ISO no disponible")
+                                val idx = activeAkaiIndex ?: throw IllegalStateException("Índice Akai no disponible")
+                                AkaiIsoParser.loadProgramsAsSf2(iso, idx, setOf(item.isoProgramIndex), item.displayName) {
+                                    cancelRequested || !isActive
+                                } to null
+                            }
+                            else -> {
+                                val resolver = activeSafResolver ?: throw IllegalStateException("Carpeta no disponible")
+                                MultiFormatImporter.loadItemFromSaf(resolver, item, tmpDir, { cancelRequested || !isActive })
+                            }
+                        }
+                    }
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+                        MultiFormatImporter.batchConvertToZip(
+                            outputStream = os,
+                            items = selected,
+                            loader = loader,
+                            options = s.options,
+                            tempDir = tmpDir,
+                            isCancelled = { cancelRequested || !isActive }
+                        ) { done, total, line ->
+                            _state.update { st -> st.copy(progressDone = done, progressTotal = total, busyDetail = line) }
+                            appendLog(line)
+                        }
+                    } ?: throw IllegalStateException("No se pudo abrir el ZIP de salida")
+                }
+                val msg = "Lote listo: $count archivo(s) exportado(s) desde ${selected.size} origen(es)."
+                appendLog(msg)
+                _state.update { it.copy(statusBanner = msg) }
+            } catch (_: CancellationException) {
+                _state.update { it.copy(statusBanner = "Exportación por lotes cancelada") }
+            } catch (e: Exception) {
+                appendLog("ERROR lote: ${e.message}")
+                _state.update { it.copy(statusBanner = "Error lote: ${e.message}") }
+            } finally {
+                _state.update { it.copy(isBusy = false, busyDetail = "", progressDone = 0, progressTotal = 0) }
+            }
+        }
+    }
+
+    private suspend fun copyUriToFile(ctx: Application, uri: Uri, target: File, displayName: String) {
+        val totalSize = queryFileSize(ctx, uri)
+        var copied = 0L
+        var lastReportMs = 0L
+        val buf = ByteArray(256 * 1024)
+        ctx.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(target).use { fos ->
+                while (!cancelRequested) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    fos.write(buf, 0, n)
+                    copied += n
+                    val now = System.currentTimeMillis()
+                    if (totalSize > 15L * 1024L * 1024L && now - lastReportMs > 180L) {
+                        lastReportMs = now
+                        val doneMb = (copied / (1024L * 1024L)).toInt()
+                        val totalMb = (totalSize / (1024L * 1024L)).toInt().coerceAtLeast(1)
+                        val detail = "$displayName · ${ExportPlanner.formatBytes(copied)} / ${ExportPlanner.formatBytes(totalSize)}"
+                        _state.update { st ->
+                            st.copy(progressDone = doneMb, progressTotal = totalMb, busyDetail = detail)
+                        }
+                    }
+                }
+            }
+        } ?: throw IllegalStateException("No se pudo leer el archivo seleccionado")
+        if (cancelRequested) {
+            target.delete()
+            throw CancellationException("Copy cancelled")
+        }
     }
 
     private fun loadSf2Immediate(uri: Uri, name: String) {
@@ -334,8 +813,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         throw CancellationException("Load cancelled")
                     }
                     // Parse headers directly from disk — keeps multi-GB `smpl` block out of RAM
+                    // If an SF3 was misnamed `.sf2`, transparently decode its Ogg Vorbis samples!
                     try {
-                        Sf2Parser.parseFile(cacheFile, name) to cacheFile
+                        val parsed = Sf2Parser.parseFile(cacheFile, name)
+                        if (Sf3Decoder.isSf3(parsed)) {
+                            parsed.close()
+                            val decoded = Sf3Decoder.decodeSf3File(
+                                sf3File = cacheFile,
+                                displayName = name,
+                                tempDir = ctx.cacheDir,
+                                isCancelled = { cancelRequested || !isActive }
+                            ) { d, t ->
+                                val detail = stringsFor(_state.value.language).decodingSf3Fmt(d, t)
+                                _state.update { st -> st.copy(progressDone = d, progressTotal = t, busyDetail = detail) }
+                            }
+                            cacheFile.delete()
+                            decoded to null
+                        } else {
+                            parsed to cacheFile
+                        }
                     } catch (e: Exception) {
                         cacheFile.delete()
                         throw e
@@ -563,10 +1059,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun suggestedExportFileName(): String {
         val sf = _state.value.sf2 ?: return "export.zip"
-        val base = sanitizeFileName(sf.fileName.replace(Regex("""\.sf2$""", RegexOption.IGNORE_CASE), ""), "soundfont")
+        val base = sanitizeFileName(
+            sf.fileName.replace(Regex("""\.(sf2|sf3|sfz|nki|iso|bin|img|zip)$""", RegexOption.IGNORE_CASE), ""),
+            "soundfont"
+        )
         return when (_state.value.options.format) {
             ExportFormat.DWB -> "$base.dwb"
             ExportFormat.DWP -> "${base}_DWP.zip"
+            ExportFormat.SF2 -> "${base}_SF2.zip"
             ExportFormat.SFZ -> "${base}_SFZ.zip"
             ExportFormat.WAV -> "${base}_WAV.zip"
         }

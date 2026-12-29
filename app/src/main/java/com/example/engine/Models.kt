@@ -273,9 +273,30 @@ data class MidiFileInfo(
 enum class ExportFormat(val extension: String) {
     DWP("dwp"),
     DWB("dwb"),
+    SF2("sf2"),
     SFZ("sfz"),
     WAV("wav")
 }
+
+enum class SourceFormat(val badge: String) {
+    SF2("SF2"),
+    SF3("SF3"),
+    SFZ("SFZ"),
+    NKI("NKI"),
+    AKAI_ISO("ISO"),
+    ZIP("ZIP")
+}
+
+data class SelectableSourceItem(
+    val id: String,
+    val displayName: String,
+    val relativePath: String,
+    val format: SourceFormat,
+    val sizeBytes: Long = 0L,
+    val selected: Boolean = true,
+    val isProgramInsideIso: Boolean = false,
+    val isoProgramIndex: Int = -1
+)
 
 enum class NamePattern {
     BANK_PROG_NAME,

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
@@ -84,8 +85,10 @@ import com.example.engine.MidiTables
 import com.example.engine.NamePattern
 import com.example.engine.PresetFilter
 import com.example.engine.PresetSummary
+import com.example.engine.SelectableSourceItem
 import com.example.engine.Sf2Parser
 import com.example.engine.Sf2Preset
+import com.example.engine.SourceFormat
 import com.example.ui.theme.LocalStudioColors
 import com.example.ui.theme.MonoFontFamily
 import java.util.Locale
@@ -117,6 +120,15 @@ fun ConvertScreen(
     onLoadSettingsJson: () -> Unit,
     onClearLogs: () -> Unit,
     onCancelBusy: () -> Unit,
+    onGrantSourceFolder: () -> Unit,
+    onClearSourceFolder: () -> Unit,
+    onSourceSearchChange: (String) -> Unit,
+    onToggleSourceItem: (String) -> Unit,
+    onSelectAllSourceItems: () -> Unit,
+    onSelectNoSourceItems: () -> Unit,
+    onLoadSourceItem: (SelectableSourceItem) -> Unit,
+    onBatchExportSourceZip: () -> Unit,
+    onCloseSourceSelector: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var optionsExpanded by remember { mutableStateOf(true) }
@@ -277,37 +289,85 @@ fun ConvertScreen(
                         }
                     }
 
-                    if (state.sf2 == null) {
-                        Spacer(Modifier.height(14.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    Spacer(Modifier.height(10.dp))
+                    // Explicit SAF folder permission button for SFZ / NKI sample folders
+                    if (state.sourceFolderName == null) {
+                        TextButton(
+                            onClick = onGrantSourceFolder,
+                            enabled = !state.isBusy,
+                            modifier = Modifier.testTag("grant_source_folder_button")
                         ) {
-                            listOf("Strings/", "Piano/", "Drum Kit/").forEach { sampleFolder ->
+                            Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(strings.grantFolderBtn)
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = strings.grantedFolderFmt(state.sourceFolderName),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable(enabled = !state.isBusy) { onGrantSourceFolder() }
+                                )
+                                IconButton(
+                                    onClick = onClearSourceFolder,
+                                    modifier = Modifier.testTag("clear_source_folder_button")
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Close,
+                                        contentDescription = strings.clearFolderCd,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.sf2 == null) {
+                        Spacer(Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("SF2", "SF3", "SFZ", "NKI", "ISO", "ZIP").forEach { fmt ->
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            Icons.Outlined.Folder,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            sampleFolder,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
+                                    Text(
+                                        text = fmt,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
                                 }
                             }
+                        }
+                        if (state.sourceFolderName == null) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = strings.folderPermissionHint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     } else {
                         Spacer(Modifier.height(14.dp))
@@ -347,6 +407,140 @@ fun ConvertScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Source Container File Selector (ZIP packs, SAF folders, Akai ISO discs)
+        if (state.sourceItems.isNotEmpty()) {
+            item {
+                val selectedSourceCount = state.sourceItems.count { it.selected }
+                val filteredSourceItems = remember(state.sourceItems, state.sourceSearchQuery) {
+                    val q = state.sourceSearchQuery.trim().lowercase(Locale.getDefault())
+                    if (q.isEmpty()) state.sourceItems
+                    else state.sourceItems.filter {
+                        it.displayName.lowercase(Locale.getDefault()).contains(q) ||
+                            it.relativePath.lowercase(Locale.getDefault()).contains(q)
+                    }
+                }
+                val kindBadge = when (state.sourceContainerKind) {
+                    SourceFormat.ZIP -> strings.sourceBadgeZip
+                    SourceFormat.AKAI_ISO -> strings.sourceBadgeIso
+                    else -> strings.sourceBadgeFolder
+                }
+                StudioCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer
+                                ) {
+                                    Text(
+                                        text = kindBadge,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Text(
+                                    text = strings.sourceSelectorTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "${state.sourceContainerName.orEmpty()} · ${strings.sourceSelectorSelectedFmt(selectedSourceCount, state.sourceItems.size)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onCloseSourceSelector,
+                            modifier = Modifier.testTag("close_source_selector_button")
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = strings.sourceCloseCd)
+                        }
+                    }
+
+                    if (state.sourceItems.size > 5) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = state.sourceSearchQuery,
+                            onValueChange = onSourceSearchChange,
+                            placeholder = { Text(strings.sourceSearchHint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                            trailingIcon = if (state.sourceSearchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { onSourceSearchChange("") }) {
+                                        Icon(Icons.Outlined.Close, contentDescription = strings.clearSearchCd)
+                                    }
+                                }
+                            } else null,
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("source_search_input")
+                        )
+                    }
+
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = onSelectAllSourceItems, modifier = Modifier.testTag("source_select_all")) {
+                            Text(strings.selAll)
+                        }
+                        TextButton(onClick = onSelectNoSourceItems, modifier = Modifier.testTag("source_select_none")) {
+                            Text(strings.selNone)
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+                    ) {
+                        items(filteredSourceItems, key = { it.id }) { src ->
+                            SourceItemRow(
+                                item = src,
+                                strings = strings,
+                                enabled = !state.isBusy,
+                                onToggle = { onToggleSourceItem(src.id) },
+                                onLoad = { onLoadSourceItem(src) }
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = onBatchExportSourceZip,
+                        enabled = selectedSourceCount > 0 && !state.isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("batch_export_zip_button")
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "${strings.sourceBatchZipBtn} ($selectedSourceCount)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -541,7 +735,7 @@ fun ConvertScreen(
                         ) {
                             val zipTitle = when (state.options.format) {
                                 ExportFormat.DWB -> "bank.dwb"
-                                else -> "${state.sf2.fileName.replace(Regex("""\.sf2$""", RegexOption.IGNORE_CASE), "")}_${state.options.format.name}.zip"
+                                else -> "${state.sf2.fileName.replace(Regex("""\.(sf2|sf3|sfz|nki|iso|bin|img|zip)$""", RegexOption.IGNORE_CASE), "")}_${state.options.format.name}.zip"
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -862,7 +1056,11 @@ fun ConvertScreen(
                         Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            if (state.options.format == ExportFormat.DWB) strings.exportDwbBtn else strings.exportZipBtn,
+                            when (state.options.format) {
+                                ExportFormat.DWB -> strings.exportDwbBtn
+                                ExportFormat.SF2 -> strings.exportSf2Btn
+                                else -> strings.exportZipBtn
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -1063,6 +1261,79 @@ private fun PresetRow(
                 tint = if (summary.isFavorite) studio.amberHighlight else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(20.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun SourceItemRow(
+    item: SelectableSourceItem,
+    strings: UiStrings,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+    onLoad: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onLoad)
+            .padding(start = 2.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(
+            checked = item.selected,
+            onCheckedChange = { onToggle() },
+            enabled = enabled,
+            colors = CheckboxDefaults.colors(checkedColor = MaterialTheme.colorScheme.primary)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = item.format.badge,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                }
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            val meta = buildString {
+                val parent = item.relativePath.substringBeforeLast('/', "")
+                if (parent.isNotEmpty()) append(parent)
+                if (item.sizeBytes > 0L) {
+                    if (isNotEmpty()) append(" · ")
+                    append(ExportPlanner.formatBytes(item.sizeBytes))
+                }
+            }
+            if (meta.isNotEmpty()) {
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        TextButton(
+            onClick = onLoad,
+            enabled = enabled,
+            modifier = Modifier.testTag("load_source_${item.id}")
+        ) {
+            Text(strings.sourceLoadBtn)
         }
     }
 }

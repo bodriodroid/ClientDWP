@@ -132,7 +132,23 @@ data class UiStrings(
     val techTitle: String,
     val techRows: List<Pair<String, String>>,
     val gmTableTitle: String,
-    val gmFilterHint: String
+    val gmFilterHint: String,
+    // Multi-format & folder access
+    val grantFolderBtn: String,
+    val grantedFolderFmt: (String) -> String,
+    val clearFolderCd: String,
+    val folderPermissionHint: String,
+    val sourceSelectorTitle: String,
+    val sourceSelectorSelectedFmt: (Int, Int) -> String,
+    val sourceLoadBtn: String,
+    val sourceBatchZipBtn: String,
+    val sourceCloseCd: String,
+    val exportSf2Btn: String,
+    val decodingSf3Fmt: (Int, Int) -> String,
+    val sourceBadgeZip: String,
+    val sourceBadgeIso: String,
+    val sourceBadgeFolder: String,
+    val sourceSearchHint: String
 )
 
 fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
@@ -142,9 +158,9 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         tabAudition = "Audición",
         tabInspect = "DWP",
         tabGuide = "Sobre",
-        pickSf2Title = "Carga tu archivo .sf2",
-        pickSf2Subtitle = "Todo se procesa localmente en tu dispositivo",
-        pickSf2Btn = "Elegir .sf2",
+        pickSf2Title = "Carga SF2, SF3, SFZ, NKI, ISO o ZIP",
+        pickSf2Subtitle = "Todo local · packs .zip, discos Akai .iso y carpetas SFZ",
+        pickSf2Btn = "Elegir archivo",
         demoBtn = "Generar SF2 demo",
         presets = "presets",
         instruments = "módulos",
@@ -273,7 +289,7 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
             "¿Y el formato DWB?" to
                 "Es un banco DirectWave de hasta 16 programas (uno por canal MIDI). Útil para cargar un bank completo de una vez.",
             "¿Compatibilidad?" to
-                "Soporta SF2 con samples PCM16 (samples sm24 se leen como 16-bit). SF3/SF4 con Ogg Vorbis aún no están soportados."
+                "Soporta SF2 (PCM16/sm24), SF3 (Ogg Vorbis nativo), SFZ (+ carpeta), discos Akai S1000/S3000 (.iso), paquetes .zip y Kontakt NKI 1–4.1 sin cifrar (XML/zlib). Los NKI cifrados 4.2–8 no son descifrables (igual que en ConvertWithMoss)."
         ),
         techTitle = "Referencia técnica SF2 → DWP",
         techRows = listOf(
@@ -288,7 +304,22 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
             "54" to "sampleModes (loop continuo / sustain)"
         ),
         gmTableTitle = "Tabla General MIDI (128 programas)",
-        gmFilterHint = "Filtrar programa GM…"
+        gmFilterHint = "Filtrar programa GM…",
+        grantFolderBtn = "Carpeta SFZ / NKI",
+        grantedFolderFmt = { "Carpeta: $it" },
+        clearFolderCd = "Quitar carpeta",
+        folderPermissionHint = "Para convertir .sfz o .nki externos, otorga acceso solo a la carpeta que contiene sus samples.",
+        sourceSelectorTitle = "Selector de archivos a convertir",
+        sourceSelectorSelectedFmt = { s, t -> "$s de $t marcados" },
+        sourceLoadBtn = "Cargar",
+        sourceBatchZipBtn = "Convertir seleccionados (ZIP)",
+        sourceCloseCd = "Cerrar selector",
+        exportSf2Btn = "Exportar SF2 (ZIP)",
+        decodingSf3Fmt = { d, t -> "Decodificando SF3 (Ogg)… $d / $t" },
+        sourceBadgeZip = "ZIP",
+        sourceBadgeIso = "AKAI ISO",
+        sourceBadgeFolder = "CARPETA",
+        sourceSearchHint = "Filtrar archivos del paquete…"
     )
     AppLanguage.EN -> UiStrings(
         subtitle = "SoundFont to DirectWave · per-instrument folders",
@@ -296,9 +327,9 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         tabAudition = "Audition",
         tabInspect = "DWP",
         tabGuide = "About",
-        pickSf2Title = "Load your .sf2 file",
-        pickSf2Subtitle = "100% local processing on your device",
-        pickSf2Btn = "Choose .sf2",
+        pickSf2Title = "Load SF2, SF3, SFZ, NKI, ISO or ZIP",
+        pickSf2Subtitle = "100% local · .zip packs, Akai .iso discs & SFZ folders",
+        pickSf2Btn = "Choose file",
         demoBtn = "Generate demo SF2",
         presets = "presets",
         instruments = "modules",
@@ -427,7 +458,7 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
             "What is DWB format?" to
                 "A DirectWave bank holding up to 16 programs (one per MIDI channel) in a single file.",
             "Compatibility?" to
-                "Supports SF2 with PCM16 samples (sm24 samples are read as 16-bit). SF3/SF4 with Ogg Vorbis samples are not supported yet."
+                "Supports SF2 (PCM16/sm24), SF3 (native Ogg Vorbis), SFZ (+ folder), Akai S1000/S3000 (.iso), .zip packs, and unencrypted Kontakt 1–4.1 NKI (XML/zlib). Encrypted Kontakt 4.2–8 monoliths cannot be decrypted (matching ConvertWithMoss)."
         ),
         techTitle = "SF2 → DWP technical reference",
         techRows = listOf(
@@ -442,7 +473,22 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
             "54" to "sampleModes (continuous / sustain loop)"
         ),
         gmTableTitle = "General MIDI table (128 programs)",
-        gmFilterHint = "Filter GM program…"
+        gmFilterHint = "Filter GM program…",
+        grantFolderBtn = "SFZ / NKI folder",
+        grantedFolderFmt = { "Folder: $it" },
+        clearFolderCd = "Clear folder",
+        folderPermissionHint = "To convert external .sfz or .nki files, grant access only to the folder containing their samples.",
+        sourceSelectorTitle = "Files to convert",
+        sourceSelectorSelectedFmt = { s, t -> "$s of $t checked" },
+        sourceLoadBtn = "Load",
+        sourceBatchZipBtn = "Convert selected (ZIP)",
+        sourceCloseCd = "Close selector",
+        exportSf2Btn = "Export SF2 (ZIP)",
+        decodingSf3Fmt = { d, t -> "Decoding SF3 (Ogg)… $d / $t" },
+        sourceBadgeZip = "ZIP",
+        sourceBadgeIso = "AKAI ISO",
+        sourceBadgeFolder = "FOLDER",
+        sourceSearchHint = "Filter files in pack…"
     )
     AppLanguage.PT -> UiStrings(
         subtitle = "SoundFont para DirectWave · pastas por instrumento",
@@ -450,9 +496,9 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         tabAudition = "Audição",
         tabInspect = "DWP",
         tabGuide = "Sobre",
-        pickSf2Title = "Carregue seu arquivo .sf2",
-        pickSf2Subtitle = "Processamento 100% local no aparelho",
-        pickSf2Btn = "Escolher .sf2",
+        pickSf2Title = "Carregue SF2, SF3, SFZ, NKI, ISO ou ZIP",
+        pickSf2Subtitle = "100% local · pacotes .zip, discos Akai .iso e pastas SFZ",
+        pickSf2Btn = "Escolher arquivo",
         demoBtn = "Gerar SF2 demo",
         presets = "presets",
         instruments = "módulos",
@@ -581,7 +627,7 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
             "O que é o formato DWB?" to
                 "Um banco DirectWave com até 16 programas (um por canal MIDI).",
             "Compatibilidade?" to
-                "Suporta SF2 PCM16 (sm24 lido como 16-bit). SF3/SF4 Ogg Vorbis ainda não suportado."
+                "Suporta SF2 (PCM16/sm24), SF3 (Ogg Vorbis nativo), SFZ (+ pasta), discos Akai S1000/S3000 (.iso), pacotes .zip e Kontakt NKI 1–4.1 sem criptografia (XML/zlib). NKIs criptografados 4.2–8 não são decifráveis (como no ConvertWithMoss)."
         ),
         techTitle = "Referência técnica SF2 → DWP",
         techRows = listOf(
@@ -596,6 +642,21 @@ fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
             "54" to "sampleModes (loop contínuo / sustain)"
         ),
         gmTableTitle = "Tabela General MIDI (128 programas)",
-        gmFilterHint = "Filtrar programa GM…"
+        gmFilterHint = "Filtrar programa GM…",
+        grantFolderBtn = "Pasta SFZ / NKI",
+        grantedFolderFmt = { "Pasta: $it" },
+        clearFolderCd = "Remover pasta",
+        folderPermissionHint = "Para converter .sfz ou .nki externos, conceda acesso apenas à pasta que contém os samples.",
+        sourceSelectorTitle = "Arquivos para converter",
+        sourceSelectorSelectedFmt = { s, t -> "$s de $t marcados" },
+        sourceLoadBtn = "Carregar",
+        sourceBatchZipBtn = "Converter selecionados (ZIP)",
+        sourceCloseCd = "Fechar seletor",
+        exportSf2Btn = "Exportar SF2 (ZIP)",
+        decodingSf3Fmt = { d, t -> "Decodificando SF3 (Ogg)… $d / $t" },
+        sourceBadgeZip = "ZIP",
+        sourceBadgeIso = "AKAI ISO",
+        sourceBadgeFolder = "PASTA",
+        sourceSearchHint = "Filtrar arquivos do pacote…"
     )
 }
