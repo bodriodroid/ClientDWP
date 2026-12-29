@@ -25,13 +25,6 @@
 - Early/primitive development stage, based on the DWP/SF2 conversion approach from **ConvertWithMoss**.
 - Very heavy `.sf2` files (e.g., ~3 GB Kontakt conversions) can consume significant device resources; keep **Optimized Mode** enabled and export in batches.
 
-## Creator / Creador
-
-**Bodriodroid**
-- GitHub: https://github.com/bodriodroid
-- ZGirlsLoader: https://github.com/bodriodroid/ZGIRLSLOADER
-- Spanish Eaglercraft Patch: https://github.com/bodriodroid/Spanish_Eaglercraft_Patch
-
 ## License / Licencia
 
 Released under the **GNU General Public License v3.0 (GPL-3.0)**.
