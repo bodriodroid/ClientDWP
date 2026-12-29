@@ -1,0 +1,99 @@
+name: Release v1.0
+
+# Builds the production (release, non-debuggable) APK of ClientDWP 1.0.
+# Run it manually from the Actions tab, or push the tag v1.0 to also
+# publish a GitHub Release with the APK attached.
+#
+# Signing: set these repository secrets to sign with your own upload key:
+#   KEYSTORE_BASE64   base64 of my-upload-key.jks
+#   STORE_PASSWORD    keystore password
+#   KEY_PASSWORD      key password (alias must be "upload")
+# Without secrets the workflow generates a one-time release keystore so the
+# APK is installable, but that key changes every run: users could not update
+# over a previous install. Add the secrets before distributing widely.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" || sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Signing with the repository upload key."
+          else
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/release.keystore" \
+              -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass clientdwp -keypass clientdwp \
+              -dname "CN=ClientDWP, O=bodriodroid, C=BR"
+            echo "STORE_PASSWORD=clientdwp" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=clientdwp" >> "$GITHUB_ENV"
+            echo "::warning::No KEYSTORE_BASE64 secret set; generated a one-time release key. Add signing secrets before distributing updates."
+          fi
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build release APK (no Debug)
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace
+
+      - name: Verify APK is not debuggable and rename
+        run: |
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          echo "Built: $APK"
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort | tail -n 1)
+          if "$AAPT" dump badging "$APK" | grep -q "application-debuggable"; then
+            echo "::error::APK is debuggable; refusing to publish a Debug build."
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$APK" dist/ClientDWP-1.0.apk
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClientDWP-1.0-release
+          path: dist/ClientDWP-1.0.apk
+
+      - name: Publish GitHub Release (only on tag v1.0)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0 dist/ClientDWP-1.0.apk \
+            --title "ClientDWP v1.0" \
+            --notes "ClientDWP 1.0: conversor SF2 a DirectWave (.dwp/.dwb), SFZ+WAV y WAV para Android. APK release, sin Debug, compilado con GitHub Actions."
