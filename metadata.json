@@ -1,0 +1,6 @@
+{
+  "name": "ClientDWP",
+  "description": "Convertidor local de SoundFont (.sf2) a FL Studio DirectWave (.dwp, .dwb), SFZ y WAV con carpetas personalizadas por instrumento, favoritos, audición interactiva e inspector DWP.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
