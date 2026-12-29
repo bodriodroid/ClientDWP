@@ -81,7 +81,7 @@ jobs:
           fi
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests com.example.Sf2EngineTest --no-daemon
+        run: ./gradlew :app:testDebugUnitTest --tests org.bodriodroid.clientdwp.Sf2EngineTest --no-daemon
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
