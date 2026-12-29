@@ -1,9 +1,10 @@
-# ClientDWP v1.0
+# ClientDWP v1.1
 
 **ClientDWP** is an Android app (Kotlin, Jetpack Compose, Material 3) that converts **SoundFont 2 (`.sf2`)** files into **DirectWave (`.dwp`, `.dwb`)**, **SFZ + WAV**, and **WAV**, placing every instrument in its own folder inside the ZIP archive or target directory.
 
-- **Version:** `1.0` (`versionCode = 1`)
+- **Version:** `1.1` (`versionCode = 2`)
 - **License:** GNU GPL 3.0
+- **Application ID:** `org.bodriodroid.clientdwp`
 
 ## Features / Características
 
