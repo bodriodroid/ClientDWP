@@ -81,6 +81,7 @@ import org.bodriodroid.clientdwp.engine.ConversionOptions
 import org.bodriodroid.clientdwp.engine.ExportFormat
 import org.bodriodroid.clientdwp.engine.ExportPlanner
 import org.bodriodroid.clientdwp.engine.FolderMode
+import org.bodriodroid.clientdwp.engine.SplitMode
 import org.bodriodroid.clientdwp.engine.MidiTables
 import org.bodriodroid.clientdwp.engine.NamePattern
 import org.bodriodroid.clientdwp.engine.PresetFilter
@@ -712,6 +713,28 @@ fun ConvertScreen(
                                 onClick = { onUpdateOptions { it.copy(folderMode = mode) } },
                                 label = { Text(label) },
                                 modifier = Modifier.testTag("folder_mode_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = strings.splitModeLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SplitMode.entries.forEach { mode ->
+                            val label = when (mode) {
+                                SplitMode.PRESET -> strings.splitPreset
+                                SplitMode.SF2_MODULE -> strings.splitSf2Module
+                                SplitMode.GM_XG_MODULE -> strings.splitGmXgModule
+                            }
+                            FilterChip(
+                                selected = state.options.splitMode == mode,
+                                onClick = { onUpdateOptions { it.copy(splitMode = mode) } },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("split_mode_${mode.name.lowercase()}")
                             )
                         }
                     }

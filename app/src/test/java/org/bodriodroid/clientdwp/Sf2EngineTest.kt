@@ -22,6 +22,7 @@ import org.bodriodroid.clientdwp.engine.Sf2Writer
 import org.bodriodroid.clientdwp.engine.Sf3Decoder
 import org.bodriodroid.clientdwp.engine.SfzParser
 import org.bodriodroid.clientdwp.engine.SourceFormat
+import org.bodriodroid.clientdwp.engine.SplitMode
 import org.bodriodroid.clientdwp.engine.WavDecoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -619,6 +620,173 @@ class Sf2EngineTest {
         } finally {
             isoFile.delete()
         }
+    }
+
+    @Test
+    fun akaiIsoParser_readsMoreThan9PartitionsLongDirectoriesAndSameNameSamples() {
+        val blockSize = AkaiIsoParser.BLOCK_SIZE
+
+        fun encodeName(img: ByteArray, name: String, dstOff: Int) {
+            val padded = name.uppercase().padEnd(12, ' ').take(12)
+            for (i in 0 until 12) {
+                val c = padded[i]
+                img[dstOff + i] = when (c) {
+                    in '0'..'9' -> (c - '0').toByte()
+                    ' ' -> 10
+                    in 'A'..'Z' -> (11 + (c - 'A')).toByte()
+                    else -> 10
+                }
+            }
+        }
+
+        fun writeEntry(
+            img: ByteArray, bb: ByteBuffer, off: Int, name: String,
+            type: Int, len: Int, startBlock: Int
+        ) {
+            encodeName(img, name, off)
+            img[off + 16] = type.toByte()
+            img[off + 17] = (len and 0xFF).toByte()
+            img[off + 18] = ((len shr 8) and 0xFF).toByte()
+            img[off + 19] = ((len shr 16) and 0xFF).toByte()
+            bb.putShort(off + 20, startBlock.toShort())
+        }
+
+        fun writeProgramAndSample(
+            img: ByteArray, bb: ByteBuffer, progBlockOff: Int, sampBlockOff: Int, sampFrames: Int
+        ) {
+            img[progBlockOff + 42] = 1 // 1 keygroup
+            val kgOff = progBlockOff + 150
+            img[kgOff + 3] = 24
+            img[kgOff + 4] = 96
+            img[kgOff + 14] = 80
+            encodeName(img, "PIANO C3", kgOff + 34)
+            img[kgOff + 34 + 12] = 1
+            img[kgOff + 34 + 13] = 127
+
+            img[sampBlockOff + 2] = 60
+            encodeName(img, "PIANO C3", sampBlockOff + 3)
+            bb.putInt(sampBlockOff + 26, sampFrames)
+            bb.putInt(sampBlockOff + 30, 0)
+            bb.putInt(sampBlockOff + 34, sampFrames)
+            bb.putShort(sampBlockOff + 138, 44100.toShort())
+            for (i in 0 until sampFrames) bb.putShort(sampBlockOff + 150 + i * 2, (i * 10).toShort())
+        }
+
+        // 12 partitions x 4 blocks, same program/sample names in every partition
+        // but a different sample length in each one.
+        val partitions = 12
+        val blocksPerPartition = 4
+        val img = ByteArray(partitions * blocksPerPartition * blockSize)
+        val bb = ByteBuffer.wrap(img).order(ByteOrder.LITTLE_ENDIAN)
+        val expectedFrames = mutableListOf<Int>()
+        for (p in 0 until partitions) {
+            val base = p * blocksPerPartition * blockSize
+            bb.putShort(base, blocksPerPartition.toShort())
+            encodeName(img, "VOL$p", base + 0x00CA)
+            bb.putShort(base + 0x00CA + 12, 1)
+            bb.putShort(base + 0x00CA + 14, 1)
+            for (b in 1..3) bb.putShort(base + 0x070A + b * 2, 0x8000.toShort())
+
+            val sampFrames = 100 + p * 10
+            expectedFrames.add(sampFrames)
+            val dirOff = base + blockSize
+            writeEntry(img, bb, dirOff, "AKAI PIANO", 0x70, 300, 2)
+            writeEntry(img, bb, dirOff + 24, "PIANO C3", 0x73, 150 + sampFrames * 2, 3)
+            writeProgramAndSample(img, bb, base + 2 * blockSize, base + 3 * blockSize, sampFrames)
+        }
+
+        val isoFile = File.createTempFile("akai_many_partitions_", ".iso")
+        try {
+            isoFile.writeBytes(img)
+            val idx = AkaiIsoParser.indexDisc(isoFile)
+            assertEquals(partitions, idx.partitionCount)
+            assertEquals(partitions, idx.programs.size)
+            assertEquals(partitions, idx.samples.size)
+
+            val sf = AkaiIsoParser.loadProgramsAsSf2(isoFile, idx, null, "disc.iso")
+            assertEquals(partitions, Sf2Parser.usablePresets(sf).size)
+            // Same-name samples from different partitions must not collapse into one.
+            val lengths = sf.samples.dropLast(1).map { it.end - it.start }
+            assertEquals(expectedFrames, lengths)
+        } finally {
+            isoFile.delete()
+        }
+
+        // One volume whose directory spans 3 blocks with the program entry
+        // past the old 2-block (~682 entry) cutoff.
+        val totalBlocks = 6
+        val img2 = ByteArray(totalBlocks * blockSize)
+        val bb2 = ByteBuffer.wrap(img2).order(ByteOrder.LITTLE_ENDIAN)
+        bb2.putShort(0, totalBlocks.toShort())
+        encodeName(img2, "BIGVOL", 0x00CA)
+        bb2.putShort(0x00CA + 12, 1)
+        bb2.putShort(0x00CA + 14, 1)
+        bb2.putShort(0x070A + 1 * 2, 2) // dir chain 1 -> 2 -> 3
+        bb2.putShort(0x070A + 2 * 2, 3)
+        bb2.putShort(0x070A + 3 * 2, 0x8000.toShort())
+        bb2.putShort(0x070A + 4 * 2, 0x8000.toShort())
+        bb2.putShort(0x070A + 5 * 2, 0x8000.toShort())
+
+        // Directory entries are a seamless stream across the chained blocks.
+        val dirStream = ByteArray(3 * blockSize)
+        val dirBb = ByteBuffer.wrap(dirStream).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 700) writeEntry(dirStream, dirBb, i * 24, "DUMMY", 0x73, 200, 5)
+        writeEntry(dirStream, dirBb, 700 * 24, "AKAI PIANO", 0x70, 300, 4)
+        writeEntry(dirStream, dirBb, 701 * 24, "PIANO C3", 0x73, 150 + 500 * 2, 5)
+        dirStream.copyInto(img2, blockSize)
+        writeProgramAndSample(img2, bb2, 4 * blockSize, 5 * blockSize, 500)
+
+        val isoFile2 = File.createTempFile("akai_big_dir_", ".iso")
+        try {
+            isoFile2.writeBytes(img2)
+            val idx2 = AkaiIsoParser.indexDisc(isoFile2)
+            assertEquals(1, idx2.programs.size)
+            assertEquals(701, idx2.samples.size)
+            val sf2 = AkaiIsoParser.loadProgramsAsSf2(isoFile2, idx2, setOf(0), "disc.iso")
+            assertEquals(1, Sf2Parser.usablePresets(sf2).size)
+        } finally {
+            isoFile2.delete()
+        }
+    }
+
+    @Test
+    fun splitModes_separateSf2SubmodulesAndGmXgModuleFolders() {
+        val demo = Sf2Parser.makeDemoSf2()
+        val preset = Sf2Parser.usablePresets(demo).first { it.name == "Strings" }
+        val baseZone = Sf2Parser.zonesForPreset(demo, preset).first()
+        val zones = listOf(
+            baseZone.copy(moduleName = "Violin Section"),
+            baseZone.copy(moduleName = "Violin Section"),
+            baseZone.copy(moduleName = "Cello Section")
+        )
+        val cache = mapOf(preset.index to zones)
+
+        // SF2 Module: each submodule becomes a separate instrument.
+        val moduleUnits = ExportPlanner.buildUnits(
+            demo, listOf(preset), setOf(preset.index),
+            ConversionOptions(splitMode = SplitMode.SF2_MODULE), cache
+        )
+        assertEquals(2, moduleUnits.size)
+        assertEquals(listOf("Violin Section", "Cello Section"), moduleUnits.map { it.displayName })
+        assertEquals(listOf(2, 1), moduleUnits.map { it.zones.size })
+        assertEquals("Violin Section", moduleUnits.first().folderName)
+
+        // GM/XG Module: one instrument, separated into bank/category folders.
+        val gmUnits = ExportPlanner.buildUnits(
+            demo, listOf(preset), setOf(preset.index),
+            ConversionOptions(splitMode = SplitMode.GM_XG_MODULE), cache
+        )
+        assertEquals(1, gmUnits.size)
+        assertEquals("GM/Ensemble", gmUnits.first().folderName)
+        assertEquals(3, gmUnits.first().zones.size)
+
+        // Preset mode keeps the classic single instrument.
+        val presetUnits = ExportPlanner.buildUnits(
+            demo, listOf(preset), setOf(preset.index),
+            ConversionOptions(splitMode = SplitMode.PRESET), cache
+        )
+        assertEquals(1, presetUnits.size)
+        assertEquals("Strings", presetUnits.first().displayName)
     }
 
     @Test

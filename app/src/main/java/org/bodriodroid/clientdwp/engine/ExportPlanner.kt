@@ -131,14 +131,54 @@ object ExportPlanner {
             val zones = zonesCache[p.index] ?: Sf2Parser.zonesForPreset(sf, p)
             if (options.skipEmpty && zones.isEmpty()) continue
             val isDrum = MidiTables.isDrumPreset(p.bank, p.name)
-            if (options.mergeDrums && isDrum) {
+            if (options.mergeDrums && isDrum && options.splitMode != SplitMode.SF2_MODULE) {
                 val key = p.bank to p.program
                 drumGroups.getOrPut(key) { ArrayList() }.add(p to zones)
                 continue
             }
             val display = Sf2Parser.presetDisplayName(p, options.useGmNames)
             val module = Sf2Parser.primaryModuleName(sf, p, options.useGmNames)
-            val folder = folderForPreset(sf, p, options, customFolders)
+            if (options.splitMode == SplitMode.SF2_MODULE) {
+                // Each SF2 instrument (submodule) inside the preset becomes a
+                // separate exported instrument with only its own zones.
+                val byModule = LinkedHashMap<String, MutableList<Sf2Zone>>()
+                for (z in zones) {
+                    val key = z.moduleName.ifBlank { display }
+                    byModule.getOrPut(key) { ArrayList() }.add(z)
+                }
+                for ((moduleName, moduleZones) in byModule) {
+                    val folder = when {
+                        !customFolders[p.index].isNullOrBlank() ->
+                            folderForPreset(sf, p, options, customFolders)
+                        options.folderMode == FolderMode.PER_GM_CATEGORY ->
+                            MidiTables.gmCategory(p.bank, p.program, p.name)
+                        else -> sanitizeFolderName(moduleName, fallback = "Instrument")
+                    }
+                    units.add(
+                        ExportUnit.MelodicPreset(
+                            preset = p,
+                            displayName = moduleName,
+                            moduleName = moduleName,
+                            folderName = folder,
+                            fileBaseName = fileNameForPreset(p, moduleName, options.namePattern),
+                            zones = moduleZones
+                        )
+                    )
+                }
+                continue
+            }
+            val folder = if (options.splitMode == SplitMode.GM_XG_MODULE &&
+                customFolders[p.index].isNullOrBlank()
+            ) {
+                // Separate by GM/XG module: bank family folder + category folder.
+                val bankFolder = sanitizeFolderName(MidiTables.bankLabel(p.bank), fallback = "GM")
+                val category = sanitizeFolderName(
+                    MidiTables.gmCategory(p.bank, p.program, p.name), fallback = "Other"
+                )
+                "$bankFolder/$category"
+            } else {
+                folderForPreset(sf, p, options, customFolders)
+            }
             val fileBase = fileNameForPreset(p, display, options.namePattern)
             units.add(
                 ExportUnit.MelodicPreset(
@@ -158,7 +198,13 @@ object ExportPlanner {
                 val (p, zones) = entries[0]
                 val display = Sf2Parser.presetDisplayName(p, options.useGmNames)
                 val module = Sf2Parser.primaryModuleName(sf, p, options.useGmNames)
-                val folder = folderForPreset(sf, p, options, customFolders)
+                val folder = if (options.splitMode == SplitMode.GM_XG_MODULE &&
+                    customFolders[p.index].isNullOrBlank()
+                ) {
+                    "${sanitizeFolderName(MidiTables.bankLabel(p.bank), "Drums")}/Drums"
+                } else {
+                    folderForPreset(sf, p, options, customFolders)
+                }
                 val fileBase = fileNameForPreset(p, display, options.namePattern)
                 units.add(
                     ExportUnit.MelodicPreset(
@@ -181,6 +227,8 @@ object ExportPlanner {
                 val customOverride = entries.firstNotNullOfOrNull { customFolders[it.first.index]?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 val drumFolder = when {
                     customOverride != null -> sanitizeFolderName(customOverride, "Drum Kit")
+                    options.splitMode == SplitMode.GM_XG_MODULE ->
+                        "${sanitizeFolderName(MidiTables.bankLabel(bank), "Drums")}/Drums"
                     options.folderMode == FolderMode.PER_GM_CATEGORY -> "Drums"
                     else -> sanitizeFolderName(kitLabel, "Drum Kit")
                 }

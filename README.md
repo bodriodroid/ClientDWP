@@ -1,13 +1,14 @@
-# ClientDWP v1.1
+# ClientDWP v1.2
 
 **ClientDWP** is an Android app (Kotlin, Jetpack Compose, Material 3) that converts **SoundFont 2 (`.sf2`)** files into **DirectWave (`.dwp`, `.dwb`)**, **SFZ + WAV**, and **WAV**, placing every instrument in its own folder inside the ZIP archive or target directory.
 
-- **Version:** `1.1` (`versionCode = 2`)
+- **Version:** `1.2` (`versionCode = 3`)
 - **License:** GNU GPL 3.0
 - **Application ID:** `org.bodriodroid.clientdwp`
 
 ## Features / Características
 
+- **Split instruments by Preset, SF2 Module, or GM/XG Module**: each SF2 submodule can be exported as its own separate instrument, or presets can be separated into GM/XG module folders.
 - **Per-instrument folders**: Each instrument is exported in its own folder (`Strings/`, `Grand Piano/`, `Drum Kit/`, and `samples/` for SFZ).
 - **Custom folder renaming**: Tap any preset row to override its output folder name.
 - **Export formats**: DirectWave `.dwp` (embedded PCM float32), `.dwb` 16-channel bank, `SFZ + WAV`, and `WAV`.

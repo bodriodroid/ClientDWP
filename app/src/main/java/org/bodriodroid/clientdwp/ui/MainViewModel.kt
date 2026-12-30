@@ -15,6 +15,7 @@ import org.bodriodroid.clientdwp.engine.DwpWriter
 import org.bodriodroid.clientdwp.engine.ExportFormat
 import org.bodriodroid.clientdwp.engine.ExportPlanner
 import org.bodriodroid.clientdwp.engine.FolderMode
+import org.bodriodroid.clientdwp.engine.SplitMode
 import org.bodriodroid.clientdwp.engine.FolderPreview
 import org.bodriodroid.clientdwp.engine.MidiFileInfo
 import org.bodriodroid.clientdwp.engine.MidiParser
@@ -481,7 +482,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeIsoFile?.delete()
                 activeIsoFile = isoFile
                 activeAkaiIndex = idx
-                appendLog("Akai ISO: ${idx.volumes.size} vol, ${idx.programs.size} programas, ${idx.samples.size} samples.")
+                appendLog(
+                    "Akai ISO: ${idx.partitionCount} particiones, ${idx.volumes.size} vol, " +
+                        "${idx.programs.size} programas, ${idx.samples.size} samples " +
+                        "(${ExportPlanner.formatBytes(idx.totalSampleBytes)} de audio en el disco). " +
+                        "La conversión incluye solo los programas seleccionados."
+                )
                 if (items.isNotEmpty()) {
                     _state.update {
                         it.copy(
@@ -1230,6 +1236,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             put("readme", o.includeReadme)
             put("wrapInRootFolder", o.wrapInRootFolder)
             put("folderMode", o.folderMode.name)
+            put("splitMode", o.splitMode.name)
             put("format", o.format.name)
             put("namePattern", o.namePattern.name)
             put("transpose", o.transpose)
@@ -1272,6 +1279,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         includeReadme = j.optBoolean("readme", cur.includeReadme),
                         wrapInRootFolder = j.optBoolean("wrapInRootFolder", cur.wrapInRootFolder),
                         folderMode = FolderMode.entries.firstOrNull { it.name.equals(j.optString("folderMode"), true) } ?: cur.folderMode,
+                        splitMode = SplitMode.entries.firstOrNull { it.name.equals(j.optString("splitMode"), true) } ?: cur.splitMode,
                         format = ExportFormat.entries.firstOrNull { it.name.equals(j.optString("format"), true) } ?: cur.format,
                         namePattern = NamePattern.entries.firstOrNull { it.name.equals(j.optString("namePattern"), true) } ?: cur.namePattern,
                         transpose = j.optInt("transpose", cur.transpose).coerceIn(-24, 24),

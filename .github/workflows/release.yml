@@ -1,7 +1,7 @@
-name: Release v1.1
+name: Release v1.2
 
-# Builds the production (release, non-debuggable) APK of ClientDWP 1.1.
-# Run it manually from the Actions tab, or push the tag v1.1 to also
+# Builds the production (release, non-debuggable) APK of ClientDWP 1.2.
+# Run it manually from the Actions tab, or push the tag v1.2 to also
 # publish a GitHub Release with the APK attached.
 #
 # Signing: set these repository secrets to sign with your own upload key:
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - "v1.1"
+      - "v1.2"
 
 permissions:
   contents: write
@@ -80,19 +80,19 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          cp "$APK" dist/ClientDWP-1.1.apk
+          cp "$APK" dist/ClientDWP-1.2.apk
           ls -lh dist/
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ClientDWP-1.1-release
-          path: dist/ClientDWP-1.1.apk
+          name: ClientDWP-1.2-release
+          path: dist/ClientDWP-1.2.apk
 
-      - name: Publish GitHub Release v1.1
+      - name: Publish GitHub Release v1.2
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.1 dist/ClientDWP-1.1.apk \
-            --title "ClientDWP v1.1" \
-            --notes "ClientDWP 1.1: conversor SF2 a DirectWave (.dwp/.dwb), SFZ+WAV y WAV para Android. APK release, sin Debug, compilado con GitHub Actions."
+          gh release create v1.2 dist/ClientDWP-1.2.apk \
+            --title "ClientDWP v1.2" \
+            --notes "ClientDWP 1.2: fix del parser Akai ISO (todas las particiones y directorios completos) y separación de instrumentos por Preset, Módulo SF2 o Módulo GM/XG. APK release, sin Debug, compilado con GitHub Actions."
