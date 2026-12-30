@@ -481,7 +481,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeIsoFile?.delete()
                 activeIsoFile = isoFile
                 activeAkaiIndex = idx
-                appendLog("Akai ISO: ${idx.volumes.size} vol, ${idx.programs.size} programas, ${idx.samples.size} samples.")
+                appendLog(
+                    "Akai ISO: ${idx.partitionCount} particiones, ${idx.volumes.size} vol, " +
+                        "${idx.programs.size} programas, ${idx.samples.size} samples " +
+                        "(${ExportPlanner.formatBytes(idx.totalSampleBytes)} de audio en el disco). " +
+                        "La conversión incluye solo los programas seleccionados."
+                )
                 if (items.isNotEmpty()) {
                     _state.update {
                         it.copy(

@@ -16,7 +16,14 @@ import kotlin.math.roundToInt
 object AkaiIsoParser {
 
     const val BLOCK_SIZE = 8192
-    private const val MAX_PARTITIONS = 9
+
+    // Akai CD-ROMs can hold more than 9 partitions (e.g. 13 on some discs);
+    // only use a generous sanity cap so a corrupt size field cannot loop forever.
+    private const val MAX_PARTITIONS = 64
+
+    // A volume directory is a FAT chain of 24-byte entries and can span many
+    // blocks; reading only 2 blocks hid every file past ~682 entries.
+    private const val MAX_DIR_BLOCKS = 64
     private const val VOL_DIR_OFFSET = 0x00CA
     private const val VOL_ENTRY_SIZE = 16
     private const val VOL_MAX_ENTRIES = 100
@@ -46,8 +53,12 @@ object AkaiIsoParser {
     data class DiscIndex(
         val volumes: List<AkaiVolumeRef>,
         val programs: List<AkaiFileRef>,
-        val samples: List<AkaiFileRef>
-    )
+        val samples: List<AkaiFileRef>,
+        val partitionCount: Int = 0
+    ) {
+        /** Total bytes of sample data stored on the disc (before any selection). */
+        val totalSampleBytes: Long get() = samples.sumOf { it.lengthBytes.toLong() }
+    }
 
     private fun decodeAkaiChar(b: Int): Char = when (b and 0xFF) {
         in 0..9 -> ('0'.code + b).toChar()
@@ -120,12 +131,15 @@ object AkaiIsoParser {
         val programs = ArrayList<AkaiFileRef>()
         val samples = ArrayList<AkaiFileRef>()
 
+        var partitionCount = 0
         RandomAccessFile(isoFile, "r").use { raf ->
             var partOffset = 0L
             for (pIdx in 0 until MAX_PARTITIONS) {
                 if (partOffset + FAT_OFFSET + 64L > fileLen) break
                 val sizeBlocks = readUInt16LE(raf, partOffset)
-                if (sizeBlocks <= 1 || sizeBlocks >= 0xFFFE) break
+                // 0x8000 / 0x0FFF / 0xFFFF mark the end of the partition table.
+                if (sizeBlocks <= 1 || sizeBlocks == 0x8000 || sizeBlocks >= 0xFFFE) break
+                partitionCount++
                 val partEnd = (partOffset + sizeBlocks.toLong() * BLOCK_SIZE.toLong()).coerceAtMost(fileLen)
                 if (partEnd <= partOffset + BLOCK_SIZE.toLong()) break
 
@@ -142,7 +156,9 @@ object AkaiIsoParser {
                         val vName = decodeAkaiName(volDir, vo, 12).ifBlank { "VOL_${vi + 1}" }
                         volumes.add(AkaiVolumeRef(vName, partOffset, vStartBlock, vType))
 
-                        val dirBytes = readFileChain(raf, partOffset, vStartBlock, BLOCK_SIZE * 2)
+                        // Follow the whole directory chain, not just the first
+                        // two blocks: entries continue seamlessly across blocks.
+                        val dirBytes = readFileChain(raf, partOffset, vStartBlock, BLOCK_SIZE * MAX_DIR_BLOCKS)
                         val fCount = dirBytes.size / FILE_ENTRY_SIZE
                         for (fi in 0 until fCount) {
                             val fo = fi * FILE_ENTRY_SIZE
@@ -172,7 +188,7 @@ object AkaiIsoParser {
                 "No se detectó tabla de particiones Akai S1000/S3000 válida en esta imagen ISO."
             )
         }
-        return DiscIndex(volumes, programs, samples)
+        return DiscIndex(volumes, programs, samples, partitionCount)
     }
 
     private data class DecodedAkaiSample(
@@ -186,8 +202,10 @@ object AkaiIsoParser {
         val hasLoop: Boolean
     )
 
-    private fun parseAkaiSample(bytes: ByteArray, fallbackName: String): DecodedAkaiSample? {
-        if (bytes.size <= 150) return null
+    private fun parseAkaiSample(bytes: ByteArray, fallbackName: String, isS3000: Boolean = false): DecodedAkaiSample? {
+        // S3000 sample headers are 192 bytes, S1000 headers are 150 bytes.
+        val headerSize = if (isS3000) 192 else 150
+        if (bytes.size <= headerSize) return null
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val root = (bytes[2].toInt() and 0xFF).let { if (it in 21..127) it else 60 }
         val name = decodeAkaiName(bytes, 3, 12).ifBlank { fallbackName }
@@ -198,7 +216,7 @@ object AkaiIsoParser {
         val rate = (bb.getShort(138).toInt() and 0xFFFF).let { if (it in 8000..96000) it else 44100 }
         val fineTune = bytes[21].toInt()
 
-        val pcmOffset = 150
+        val pcmOffset = headerSize
         val availableFrames = (bytes.size - pcmOffset) / 2
         if (availableFrames <= 1) return null
         val startF = playStart.coerceIn(0, availableFrames - 1)
@@ -242,7 +260,15 @@ object AkaiIsoParser {
         displayName: String = isoFile.name,
         isCancelled: () -> Boolean = { false }
     ): Sf2Data {
-        val sampleByName = index.samples.associateBy { it.name.uppercase() }
+        // Sample names repeat across volumes/partitions, so look them up in the
+        // program's own volume first and only fall back to a disc-wide match.
+        fun sampleKey(partitionOffset: Long, volumeName: String, name: String) =
+            "$partitionOffset|${volumeName.uppercase()}|${name.uppercase()}"
+        val sampleByVolumeAndName = index.samples.associateBy {
+            sampleKey(it.partitionOffset, it.volumeName, it.name)
+        }
+        val sampleByName = HashMap<String, AkaiFileRef>()
+        for (s in index.samples) sampleByName.putIfAbsent(s.name.uppercase(), s)
         val targetPrograms = if (selectedProgramIndices.isNullOrEmpty()) {
             index.programs
         } else {
@@ -260,9 +286,10 @@ object AkaiIsoParser {
         val sampleIdxCache = HashMap<String, Int>()
         var sampleCursor = 0
 
-        fun addSample(s: DecodedAkaiSample): Int {
-            val key = s.name.uppercase()
-            sampleIdxCache[key]?.let { return it }
+        fun addSample(s: DecodedAkaiSample, cacheKey: String): Int {
+            // Key by the source file, not just the name: different volumes can
+            // hold different audio under the same sample name.
+            sampleIdxCache[cacheKey]?.let { return it }
             val start = sampleCursor
             val raw = ByteArray(s.pcm.size * 2)
             var bi = 0
@@ -291,7 +318,7 @@ object AkaiIsoParser {
                     type = 1
                 )
             )
-            sampleIdxCache[key] = idx
+            sampleIdxCache[cacheKey] = idx
             return idx
         }
 
@@ -322,10 +349,15 @@ object AkaiIsoParser {
                             if (zo + 24 > pBytes.size) break
                             val sName = decodeAkaiName(pBytes, zo, 12)
                             if (sName.isBlank()) continue
-                            val sRef = sampleByName[sName.uppercase()] ?: continue
+                            val sRef = sampleByVolumeAndName[
+                                sampleKey(progRef.partitionOffset, progRef.volumeName, sName)
+                            ] ?: sampleByName[sName.uppercase()] ?: continue
                             val sBytes = readFileChain(raf, sRef.partitionOffset, sRef.startBlock, sRef.lengthBytes)
-                            val decoded = parseAkaiSample(sBytes, sName) ?: continue
-                            val sfSampleIdx = addSample(decoded)
+                            val decoded = parseAkaiSample(sBytes, sName, sRef.isS3000) ?: continue
+                            val sfSampleIdx = addSample(
+                                decoded,
+                                sampleKey(sRef.partitionOffset, sRef.volumeName, sRef.name) + "|" + sRef.startBlock
+                            )
 
                             val velLo = (pBytes[zo + 12].toInt() and 0xFF).coerceIn(0, 127)
                             val velHi = (pBytes[zo + 13].toInt() and 0xFF).let { if (it <= 0) 127 else it.coerceIn(velLo, 127) }
@@ -374,11 +406,14 @@ object AkaiIsoParser {
 
             // Fallback: if ISO only contains standalone samples (no programs matched), expose each sample as a preset
             if (presets.isEmpty() && index.samples.isNotEmpty()) {
-                for ((si, sRef) in index.samples.take(128).withIndex()) {
+                for ((si, sRef) in index.samples.withIndex()) {
                     if (isCancelled()) throw java.util.concurrent.CancellationException("ISO load cancelled")
                     val sBytes = readFileChain(raf, sRef.partitionOffset, sRef.startBlock, sRef.lengthBytes)
-                    val decoded = parseAkaiSample(sBytes, sRef.name) ?: continue
-                    val sfSampleIdx = addSample(decoded)
+                    val decoded = parseAkaiSample(sBytes, sRef.name, sRef.isS3000) ?: continue
+                    val sfSampleIdx = addSample(
+                        decoded,
+                        sampleKey(sRef.partitionOffset, sRef.volumeName, sRef.name) + "|" + sRef.startBlock
+                    )
                     val instStartBag = ibags.size
                     ibags.add(Sf2Bag(igens.size, 0))
                     igens.add(Sf2Gen(43, 0, 0, 127))
@@ -392,7 +427,7 @@ object AkaiIsoParser {
                     val pBagStart = pbags.size
                     pbags.add(Sf2Bag(pgens.size, 0))
                     pgens.add(Sf2Gen(41, instIdx, 0, 0))
-                    presets.add(Sf2Preset(presets.size, decoded.name.take(19), si % 128, 0, pBagStart))
+                    presets.add(Sf2Preset(presets.size, decoded.name.take(19), si % 128, si / 128, pBagStart))
                 }
             }
         }
