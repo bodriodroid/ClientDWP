@@ -12,6 +12,7 @@ import org.bodriodroid.clientdwp.engine.ConversionOptions
 import org.bodriodroid.clientdwp.engine.ExportFormat
 import org.bodriodroid.clientdwp.engine.FolderMode
 import org.bodriodroid.clientdwp.engine.NamePattern
+import org.bodriodroid.clientdwp.engine.SplitMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -38,6 +39,7 @@ class SettingsStore(private val context: Context) {
         val README = booleanPreferencesKey("include_readme")
         val WRAP_ROOT = booleanPreferencesKey("wrap_root")
         val FOLDER_MODE = stringPreferencesKey("folder_mode")
+        val SPLIT_MODE = stringPreferencesKey("split_mode")
         val NAME_PATTERN = stringPreferencesKey("name_pattern")
         val TRANSPOSE = intPreferencesKey("transpose")
         val GAIN_DB = floatPreferencesKey("gain_db")
@@ -54,6 +56,7 @@ class SettingsStore(private val context: Context) {
         val lang = AppLanguage.entries.firstOrNull { it.code == p[Keys.LANGUAGE] } ?: AppLanguage.ES
         val fmt = ExportFormat.entries.firstOrNull { it.name == p[Keys.FORMAT] } ?: ExportFormat.DWP
         val fMode = FolderMode.entries.firstOrNull { it.name == p[Keys.FOLDER_MODE] } ?: FolderMode.PER_INSTRUMENT
+        val sMode = SplitMode.entries.firstOrNull { it.name == p[Keys.SPLIT_MODE] } ?: SplitMode.PRESET
         val pat = NamePattern.entries.firstOrNull { it.name == p[Keys.NAME_PATTERN] } ?: NamePattern.BANK_PROG_NAME
         PersistedSettings(
             darkTheme = p[Keys.DARK_THEME] ?: true,
@@ -67,6 +70,7 @@ class SettingsStore(private val context: Context) {
                 includeReadme = p[Keys.README] ?: true,
                 wrapInRootFolder = p[Keys.WRAP_ROOT] ?: false,
                 folderMode = fMode,
+                splitMode = sMode,
                 namePattern = pat,
                 transpose = p[Keys.TRANSPOSE] ?: 0,
                 gainDb = p[Keys.GAIN_DB] ?: 0f,
@@ -101,6 +105,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.README] = o.includeReadme
             p[Keys.WRAP_ROOT] = o.wrapInRootFolder
             p[Keys.FOLDER_MODE] = o.folderMode.name
+            p[Keys.SPLIT_MODE] = o.splitMode.name
             p[Keys.NAME_PATTERN] = o.namePattern.name
             p[Keys.TRANSPOSE] = o.transpose
             p[Keys.GAIN_DB] = o.gainDb

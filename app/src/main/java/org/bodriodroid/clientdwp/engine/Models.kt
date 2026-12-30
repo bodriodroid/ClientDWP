@@ -311,6 +311,20 @@ enum class FolderMode {
     PER_GM_CATEGORY
 }
 
+/**
+ * How exported instruments are separated inside the ZIP:
+ * - [PRESET]: one instrument per SF2 preset (classic behaviour).
+ * - [SF2_MODULE]: each SF2 instrument (submodule) inside a preset becomes its
+ *   own separate instrument, named after the submodule.
+ * - [GM_XG_MODULE]: one instrument per preset, separated into GM / XG / GS
+ *   module folders by bank and category.
+ */
+enum class SplitMode {
+    PRESET,
+    SF2_MODULE,
+    GM_XG_MODULE
+}
+
 enum class AppLanguage(val code: String, val label: String) {
     ES("es", "Español"),
     EN("en", "English"),
@@ -325,6 +339,7 @@ data class ConversionOptions(
     val includeReadme: Boolean = true,
     val wrapInRootFolder: Boolean = false,
     val folderMode: FolderMode = FolderMode.PER_INSTRUMENT,
+    val splitMode: SplitMode = SplitMode.PRESET,
     val namePattern: NamePattern = NamePattern.BANK_PROG_NAME,
     val transpose: Int = 0,
     val gainDb: Float = 0f,

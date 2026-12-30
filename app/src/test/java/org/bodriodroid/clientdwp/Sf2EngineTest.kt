@@ -22,6 +22,7 @@ import org.bodriodroid.clientdwp.engine.Sf2Writer
 import org.bodriodroid.clientdwp.engine.Sf3Decoder
 import org.bodriodroid.clientdwp.engine.SfzParser
 import org.bodriodroid.clientdwp.engine.SourceFormat
+import org.bodriodroid.clientdwp.engine.SplitMode
 import org.bodriodroid.clientdwp.engine.WavDecoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -746,6 +747,46 @@ class Sf2EngineTest {
         } finally {
             isoFile2.delete()
         }
+    }
+
+    @Test
+    fun splitModes_separateSf2SubmodulesAndGmXgModuleFolders() {
+        val demo = Sf2Parser.makeDemoSf2()
+        val preset = Sf2Parser.usablePresets(demo).first { it.name == "Strings" }
+        val baseZone = Sf2Parser.zonesForPreset(demo, preset).first()
+        val zones = listOf(
+            baseZone.copy(moduleName = "Violin Section"),
+            baseZone.copy(moduleName = "Violin Section"),
+            baseZone.copy(moduleName = "Cello Section")
+        )
+        val cache = mapOf(preset.index to zones)
+
+        // SF2 Module: each submodule becomes a separate instrument.
+        val moduleUnits = ExportPlanner.buildUnits(
+            demo, listOf(preset), setOf(preset.index),
+            ConversionOptions(splitMode = SplitMode.SF2_MODULE), cache
+        )
+        assertEquals(2, moduleUnits.size)
+        assertEquals(listOf("Violin Section", "Cello Section"), moduleUnits.map { it.displayName })
+        assertEquals(listOf(2, 1), moduleUnits.map { it.zones.size })
+        assertEquals("Violin Section", moduleUnits.first().folderName)
+
+        // GM/XG Module: one instrument, separated into bank/category folders.
+        val gmUnits = ExportPlanner.buildUnits(
+            demo, listOf(preset), setOf(preset.index),
+            ConversionOptions(splitMode = SplitMode.GM_XG_MODULE), cache
+        )
+        assertEquals(1, gmUnits.size)
+        assertEquals("GM/Ensemble", gmUnits.first().folderName)
+        assertEquals(3, gmUnits.first().zones.size)
+
+        // Preset mode keeps the classic single instrument.
+        val presetUnits = ExportPlanner.buildUnits(
+            demo, listOf(preset), setOf(preset.index),
+            ConversionOptions(splitMode = SplitMode.PRESET), cache
+        )
+        assertEquals(1, presetUnits.size)
+        assertEquals("Strings", presetUnits.first().displayName)
     }
 
     @Test
